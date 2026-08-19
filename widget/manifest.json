@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.vltic.guard",
+  "name": "Extension Guard",
+  "version": "1.0.0",
+  "author": "vltic",
+  "license": "MIT",
+  "homepage": "https://github.com/vltic/omarchy-guard",
+  "description": "At-a-glance status for omarchy-guard: which plugins are pinned, which have updates waiting, and which are not managed at all",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Extension Guard",
+    "description": "Shield icon showing pinned plugins, pending updates, and unmanaged plugins. Read-only: adopting an update stays a deliberate terminal step.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshSeconds": 60
+    },
+    "schema": [
+      { "key": "refreshSeconds", "type": "integer", "label": "Refresh interval (seconds)", "min": 15, "max": 3600, "step": 15, "defaultValue": 60 }
+    ]
+  }
+}

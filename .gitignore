@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+
+# Personal/session working notes — never intended for the repo, public or not.
+HANDOFF.md
