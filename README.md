@@ -1,4 +1,4 @@
-# omarchy-guard
+# Omarchy Guard
 
 Pinned, human-gated updates for third-party [Omarchy](https://omarchy.org) plugins.
 
