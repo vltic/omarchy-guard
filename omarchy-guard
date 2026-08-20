@@ -30,11 +30,14 @@ SHA and path is read from the registry, never from the caller.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime as _dt
+import errno
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -267,13 +270,101 @@ def entry_fields(entry: dict) -> tuple[str, str, str]:
     )
 
 
-def entry_candidate(entry: dict) -> dict | None:
-    candidate = entry.get("candidate")
-    if candidate is None:
-        return None
-    if not isinstance(candidate, dict) or "commit" not in candidate:
-        return None
-    return candidate
+def registry_field(entry: dict, field: str, limit: int = 200,
+                   absent: str | None = None) -> str:
+    """A registry value rendered for a terminal: never raw, never a traceback.
+
+    registry.json is a plain file the user can edit and any bug can corrupt, so
+    every value read out of it is untrusted terminal input. A wrong *type* is as
+    much of a problem as a hostile string: `entry["ref"][:12]` on an integer
+    raises, and the traceback then buries whatever the command was reporting.
+
+    `absent` is what a missing or empty value renders as; the default names the
+    field so an operator can see which one is missing.
+    """
+    value = entry.get(field)
+    if value is None:
+        return absent if absent is not None else f"<no {field}>"
+    if not isinstance(value, str):
+        return f"<invalid {field}: {type(value).__name__}>"
+    cleaned = safe_text(value, limit)
+    if not cleaned:
+        return absent if absent is not None else f"<empty {field}>"
+    return cleaned
+
+
+def short_commit(value: object) -> str:
+    """A commit for display: validated where possible, sanitized regardless."""
+    if value is None:
+        return "<no commit>"
+    if not isinstance(value, str):
+        return f"<invalid commit: {type(value).__name__}>"
+    # Judged before sanitizing, not after: stripping an escape sequence out of
+    # "\x1b[2J<40 hex chars>" would leave a string that passes for a valid SHA,
+    # and the value would then be displayed as though nothing had been wrong
+    # with it. Only the diagnostic goes through safe_text.
+    text = value.strip().lower()
+    if not text:
+        return "<empty commit>"
+    if SHA_RE.fullmatch(text):
+        return text[:12]
+    return f"<invalid commit: {safe_text(text, 12)}>"
+
+
+def candidate_state(entry: dict) -> tuple[str, dict | None, str]:
+    """Classify `entry["candidate"]` as "absent", "malformed" or "ok".
+
+    Returns (state, candidate, reason); `candidate` is the dict only when the
+    state is "ok", and `reason` is a short explanation only when it is
+    "malformed".
+
+    Absence and malformation are different facts and must not collapse into one.
+    A candidate the guard cannot read is not "up to date" — it is a registry
+    entry it cannot interpret, and reporting nothing pending would hide a
+    waiting update behind a typo.
+
+    `reviewed` is compared against the literal booleans, never for truthiness.
+    `bool("false")` is True, so a hand-edited or badly-serialised registry could
+    otherwise mark a candidate reviewed and walk it straight through the
+    adoption gate — the one check standing between an unreviewed upstream commit
+    and the disk.
+    """
+    if "candidate" not in entry or entry["candidate"] is None:
+        return "absent", None, ""
+    candidate = entry["candidate"]
+    if not isinstance(candidate, dict):
+        return ("malformed", None,
+                f"candidate is a {type(candidate).__name__}, not an object")
+    if "commit" not in candidate:
+        return "malformed", None, "candidate has no commit"
+    commit = candidate["commit"]
+    # Normalised the same way require_sha does, so what classifies as usable
+    # here is exactly what review and adopt will accept afterwards.
+    if not isinstance(commit, str) or not SHA_RE.fullmatch(commit.strip().lower()):
+        return ("malformed", None,
+                f"candidate commit is not a full 40-character SHA "
+                f"({short_commit(commit)})")
+    reviewed = candidate.get("reviewed")
+    if "reviewed" in candidate and reviewed is not True and reviewed is not False:
+        shown = reviewed if isinstance(reviewed, (str, int)) else type(reviewed).__name__
+        return ("malformed", None,
+                f"candidate 'reviewed' is {safe_text(shown, 40)!r}, not true or false")
+    return "ok", candidate, ""
+
+
+def entry_history(entry: dict) -> list[dict]:
+    """Previously approved pins, normalised to a list of usable records.
+
+    `entry["history"]` is whatever is in registry.json — it has been seen as a
+    dict and as null, and iterating either one raised out of the middle of
+    `summary`, which is the single call the bar widget makes. One malformed
+    entry must cost that entry, never the whole widget.
+    """
+    history = entry.get("history")
+    if not isinstance(history, list):
+        return []
+    return [h for h in history
+            if isinstance(h, dict) and isinstance(h.get("commit"), str)]
 
 
 # --------------------------------------------------------------------------
@@ -825,8 +916,11 @@ def defuse_symlinks(root: Path) -> list[str]:
             rel = str(path.relative_to(root))
             try:
                 target = os.readlink(path)
-                if path.is_dir() and not path.is_symlink():
-                    continue
+                # No is_dir() guard here: the loop above already skipped every
+                # non-symlink, so `not path.is_symlink()` could never be true and
+                # the branch was dead. A symlink *to* a directory still has to be
+                # defused — that is precisely the reach being removed — and
+                # os.remove unlinks the link itself, never its target.
                 os.remove(path)
                 path.write_text(
                     f"[omarchy-guard] This path was a symbolic link pointing to:\n"
@@ -1079,10 +1173,11 @@ AGENT_PROFILES: dict[str, dict] = {
         "binary": "codex", "build_argv": _codex_argv, "parse": _codex_parse,
         "env_extra": ("OPENAI_API_KEY", "CODEX_HOME"),
         # read_only_enforced and network_blocked are False because neither is
-        # confirmed, and these flags are consumed as guarantees: read_only_enforced
-        # is what UNSAFE_AGENTS keys off, so claiming it on an inference would let
-        # codex be auto-selected on a promise the notes themselves do not make.
-        # An unconfirmed guarantee has to read as absent, not as true.
+        # confirmed, and these flags are consumed as guarantees: UNSAFE_AGENTS is
+        # derived from HOST_SAFETY_GUARANTEES, so an agent is auto-selectable only
+        # when it confirms *all four*. Claiming either of these on an inference
+        # would let codex be auto-selected on a promise the notes themselves do
+        # not make. An unconfirmed guarantee has to read as absent, not as true.
         "hardening": {"isolated_cwd": True, "read_only_enforced": False,
                       "ambient_config_blocked": True, "structured_output": True,
                       "network_blocked": False},
@@ -1169,24 +1264,51 @@ AGENT_PROFILES: dict[str, dict] = {
 # Preference order when no --agent/$OMARCHY_GUARD_AGENT is given: most-hardened first.
 AGENT_PREFERENCE_ORDER = ["claude", "codex", "copilot", "gemini", "grok", "opencode", "crush"]
 
-# Agents without confirmed read-only confinement. Triage hands an untrusted
-# repository to the CLI, so for these the repository may be able to make the CLI
-# run commands on this machine — the report's hardening caveat is printed after
-# that has already happened, which is disclosure, not protection. Requiring an
-# explicit opt-in keeps them usable for someone who has decided that is fine,
-# without ever making it the thing that happens by default.
+# The guarantees an agent must have *confirmed* before it may be chosen without
+# anyone asking for it. Triage hands an untrusted repository to the CLI, so each
+# of these is a way that repository could reach the host:
 #
-# The set mixes two situations deliberately, because the gate's question is only
-# "is confinement confirmed?": opencode and crush expose no read-only mode at
-# all, while codex documents one whose effect on the candidate directory is
-# unverified (--add-dir is documented as making that directory writable). The
-# per-agent "notes" carry that distinction; this flag does not.
+#   isolated_cwd           - the agent's own project-config auto-discovery runs
+#                            against the candidate tree if the cwd is not separate
+#   read_only_enforced     - shell/write tools reachable from the review
+#   ambient_config_blocked - ambient/MCP config the candidate can influence
+#   network_blocked        - exfiltration, or fetching a second stage
+#
+# All four are required together. Gating on read-only alone was too narrow: an
+# agent that cannot write but can still reach the network, or still auto-loads
+# config out of the untrusted tree, is not safe to select silently. The report's
+# hardening caveat is printed after the agent has already run, which is
+# disclosure, not protection; the opt-in is the protection.
+#
+# structured_output is deliberately NOT required here. A best-effort parse can
+# produce a wrong or truncated report — a correctness problem the report caveat
+# covers — not a path from the repository to this machine.
+#
+# Missing guarantees differ in kind, and the per-agent "notes" carry that:
+# opencode and crush expose no read-only mode at all; codex documents one whose
+# effect on the candidate directory is unverified; gemini has no confirmed
+# network block; grok neither isolates the cwd nor blocks ambient config. This
+# gate asks only whether every required guarantee is confirmed.
 #
 # Derived from the profiles rather than hand-listed, so a new weak profile is
-# covered the moment it sets the flag.
+# covered the moment it fails any guarantee.
+HOST_SAFETY_GUARANTEES = (
+    "isolated_cwd",
+    "read_only_enforced",
+    "ambient_config_blocked",
+    "network_blocked",
+)
+
+
+def missing_host_guarantees(name: str) -> list[str]:
+    """Which required guarantees this agent does not confirm, in a fixed order."""
+    hardening = AGENT_PROFILES[name]["hardening"]
+    return [g for g in HOST_SAFETY_GUARANTEES if not hardening.get(g)]
+
+
 UNSAFE_AGENTS = frozenset(
-    name for name, prof in AGENT_PROFILES.items()
-    if not prof["hardening"]["read_only_enforced"]
+    name for name in AGENT_PROFILES
+    if missing_host_guarantees(name)
 )
 UNSAFE_AGENT_ENV = "OMARCHY_GUARD_ALLOW_UNSAFE_AGENT"
 
@@ -1213,16 +1335,19 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
 
     Returns (report, ran_ok, quarantined, agent_used). `agent` selects which
     AI CLI to use (see AGENT_PROFILES); falls back to $OMARCHY_GUARD_AGENT,
-    then the first available in AGENT_PREFERENCE_ORDER with confirmed read-only
-    confinement. Agents in UNSAFE_AGENTS are never selected automatically
+    then the first available in AGENT_PREFERENCE_ORDER with every host-safety
+    guarantee confirmed. Agents in UNSAFE_AGENTS are never selected automatically
     and need `allow_unsafe` (--allow-unsafe-agent / $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT)
     even when named explicitly.
 
-    Hardening varies by agent — see each profile's "hardening" dict. Per
-    policy, an agent short of claude's guarantees still runs rather than being
-    refused; the gap is prepended to the returned report itself so the human
-    reviewer sees it before the model's findings, not buried in a return value
-    nothing displays.
+    Hardening varies by agent — see each profile's "hardening" dict. An agent
+    missing any of HOST_SAFETY_GUARANTEES is not merely caveated: it is never
+    selected automatically, and naming it needs `--allow-unsafe-agent` as well,
+    so `--agent <name>` alone is refused. Gaps that are *not* host-safety
+    guarantees (today: structured_output) do still run, and every gap — plus any
+    `notes` — is prepended to the returned report so the human reviewer sees it
+    before the model's findings rather than buried in a return value nothing
+    displays.
 
     The working directory is a scratch directory, never the untrusted tree,
     for every agent whose profile allows separating the two
@@ -1241,11 +1366,12 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
             return (f"_AI triage unavailable: unknown agent {selected_name!r}. Known "
                     f"agents: {', '.join(AGENT_PROFILES)}._\n"), False, [], selected_name
         if selected_name in UNSAFE_AGENTS and not allow_unsafe:
+            gaps = ", ".join(missing_host_guarantees(selected_name))
             return (f"_AI triage refused: `{selected_name}` does not have confirmed "
-                    "read-only confinement, so triage may let the reviewed repository "
-                    "run commands on this machine. Pass `--allow-unsafe-agent` (or set "
-                    f"`{UNSAFE_AGENT_ENV}=1`) to accept that, or choose an agent with "
-                    "confirmed read-only confinement: "
+                    f"host-safety guarantees (missing: {gaps}), so triage may let the "
+                    "reviewed repository reach this machine. Pass "
+                    f"`--allow-unsafe-agent` (or set `{UNSAFE_AGENT_ENV}=1`) to accept "
+                    "that, or choose an agent with all of them confirmed: "
                     f"{', '.join(n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS)}._\n"
                     ), False, [], selected_name
         if shutil.which(profile["binary"]) is None:
@@ -1253,9 +1379,9 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
                     f"installed._\n"), False, [], selected_name
     else:
         profile = None
-        # Never auto-select an agent without confirmed read-only confinement:
-        # automatic review selection must not quietly risk executing the
-        # candidate's code just because the safer CLIs happen to be uninstalled.
+        # Never auto-select an agent missing any host-safety guarantee: automatic
+        # review selection must not quietly widen what the candidate can reach
+        # just because the safer CLIs happen to be uninstalled.
         #
         # `allow_unsafe` deliberately does NOT widen this list. The override says
         # "I accept this specific agent", which is only meaningful for an agent
@@ -1277,10 +1403,10 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
                 # Said the same way whether or not the override is set: it is not
                 # what is missing here — the explicit `--agent` is.
                 extra = (f" ({', '.join(skipped)} is installed but does not have "
-                         "confirmed read-only confinement; name it with `--agent` *and* "
-                         "`--allow-unsafe-agent` if you accept that)")
+                         "confirmed host-safety guarantees; name it with `--agent` "
+                         "*and* `--allow-unsafe-agent` if you accept that)")
             return (f"_AI triage unavailable: none of the AI CLIs with confirmed "
-                    f"read-only confinement "
+                    f"host-safety guarantees "
                     f"({', '.join(n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS)}) "
                     f"are installed{extra}._\n"
                     ), False, [], None
@@ -1526,8 +1652,11 @@ def cmd_check(args) -> int:
                     entry["candidate"] = None  # upstream rolled back to what we pinned
                 print(f"{plugin_id}: up to date ({approved[:12]})")
             else:
-                candidate = entry_candidate(entry) or {}
-                if candidate.get("commit") != remote_sha:
+                cstate, candidate, _reason = candidate_state(entry)
+                # A malformed record is replaced outright: this poll just learned
+                # the authoritative commit, and rewriting it as unreviewed is
+                # both correct and the fail-closed direction.
+                if cstate != "ok" or candidate.get("commit") != remote_sha:
                     entry["candidate"] = {
                         "commit": remote_sha,
                         "seen_at": now_iso(),
@@ -1536,7 +1665,8 @@ def cmd_check(args) -> int:
                         "diff": None,
                     }
                     new_updates.append((plugin_id, remote_sha))
-                state = "reviewed" if entry["candidate"].get("reviewed") else "unreviewed"
+                state = ("reviewed" if entry["candidate"].get("reviewed") is True
+                         else "unreviewed")
                 print(f"{plugin_id}: UPDATE {approved[:12]} -> {remote_sha[:12]} ({state})")
 
             # Local drift: the installed copy no longer matches what was approved.
@@ -1657,8 +1787,16 @@ def cmd_check(args) -> int:
 def cmd_review(args) -> int:
     reg = load_registry()
     entry = get_entry(reg, args.id)
-    candidate = entry.get("candidate")
-    if not candidate:
+    # A candidate that cannot be read is refused, never mistaken for none:
+    # "nothing to review" and "this entry is unreadable" call for opposite
+    # responses from whoever is looking.
+    cstate, candidate, reason = candidate_state(entry)
+    if cstate == "malformed":
+        raise GuardError(
+            f"{args.id}: {safe_text(reason, 200)}. Refusing to review it — fix "
+            f"the entry with `omarchy-guard status {args.id}` in front of you, "
+            "or re-run `omarchy-guard check` to record the candidate afresh.")
+    if candidate is None:
         print(f"{args.id}: no pending update to review.")
         return 0
 
@@ -1684,7 +1822,12 @@ def cmd_review(args) -> int:
         diff_path.write_text(raw_diff, encoding="utf-8")
         display_diff, diff_clipped = cap_text(raw_diff)
 
-        print("  running AI triage (read-only, agent config neutralised) ...")
+        # Deliberately not "read-only, agent config neutralised": quarantine
+        # always happens, but read-only confinement is a per-agent guarantee
+        # that the explicitly opted-in agents do not have. Claiming it for every
+        # run would state as fact the very thing --allow-unsafe-agent waives.
+        # What each run actually got is in the report's hardening caveat.
+        print("  running AI triage (agent-configuration paths quarantined) ...")
         ai, ai_ok, quarantined, ai_agent = run_ai_audit(
             tree, args.id, new_sha, old_sha, display_diff, agent=args.agent,
             allow_unsafe=args.allow_unsafe_agent)
@@ -1763,8 +1906,14 @@ def cmd_review(args) -> int:
 def cmd_adopt(args) -> int:
     reg = load_registry()
     entry = get_entry(reg, args.id)
-    candidate = entry.get("candidate")
-    if not candidate:
+    cstate, candidate, reason = candidate_state(entry)
+    if cstate == "malformed":
+        raise GuardError(
+            f"{args.id}: {safe_text(reason, 200)}. Refusing to adopt it — a "
+            "candidate whose recorded review state cannot be read has not been "
+            f"reviewed. Re-run `omarchy-guard check` then `omarchy-guard review "
+            f"{args.id}`.")
+    if candidate is None:
         print(f"{args.id}: nothing to adopt.")
         return 0
 
@@ -1772,7 +1921,8 @@ def cmd_adopt(args) -> int:
     url, _ref, old_sha = entry_fields(entry)
     new_sha = require_sha(candidate["commit"])
 
-    if not candidate.get("reviewed") and not args.force_unreviewed:
+    # `is True`, never truthiness: this is the gate, and bool("false") is True.
+    if candidate.get("reviewed") is not True and not args.force_unreviewed:
         raise GuardError(
             f"{args.id} candidate {new_sha[:12]} has not been reviewed; "
             f"run `omarchy-guard review {args.id}` first (or pass --force-unreviewed)"
@@ -1780,7 +1930,8 @@ def cmd_adopt(args) -> int:
 
     print(f"Adopting {args.id}: {old_sha[:12]} -> {new_sha[:12]}")
     if candidate.get("report"):
-        print(f"Report: {candidate['report']}")
+        # A registry-supplied path, so sanitized like every other stored string.
+        print(f"Report: {registry_field(candidate, 'report', 400)}")
     if not args.yes:
         if not sys.stdin.isatty():
             raise GuardError("refusing to adopt without confirmation; pass --yes")
@@ -1844,9 +1995,9 @@ def cmd_rollback(args) -> int:
     entry = get_entry(reg, args.id)
     url, _ref, current = entry_fields(entry)
 
-    history = entry.get("history")
-    history = history if isinstance(history, list) else []
-    previous = [h for h in history if isinstance(h, dict) and isinstance(h.get("commit"), str)]
+    previous = entry_history(entry)
+    raw_history = entry.get("history")
+    history = raw_history if isinstance(raw_history, list) else []
 
     if args.list:
         if not previous:
@@ -1854,7 +2005,10 @@ def cmd_rollback(args) -> int:
             return 0
         print(f"{args.id} — currently pinned at {current[:12]}")
         for item in reversed(previous):
-            print(f"  {require_sha(item['commit'])[:12]}  replaced {item.get('replaced_at', '?')}")
+            # Both halves come out of the registry: the commit is re-validated,
+            # and the timestamp is free-form text that has to be sanitized.
+            print(f"  {short_commit(item.get('commit'))}"
+                  f"  replaced {registry_field(item, 'replaced_at', 40, absent='?')}")
         return 0
 
     if not previous:
@@ -1948,14 +2102,27 @@ def cmd_list(args) -> int:
     if not reg["plugins"]:
         print("No plugins enrolled. Add one with: omarchy-guard enroll <git-url>")
         return 0
+    # Everything printed below comes out of registry.json, which the user can
+    # edit: the key, the pin, the ref, the remote and the candidate all go
+    # through the sanitizers, and a malformed entry produces a diagnostic line
+    # rather than a traceback that hides every other plugin.
     for plugin_id, entry in sorted(reg["plugins"].items()):
-        candidate = entry.get("candidate")
+        name = safe_text(plugin_id, 120)
+        if not isinstance(entry, dict):
+            print(f"{name}\n  MALFORMED registry entry ({type(entry).__name__})")
+            continue
+        cstate, candidate, reason = candidate_state(entry)
         state = "up to date"
-        if candidate:
-            state = (f"update {candidate['commit'][:12]} "
-                     f"({'reviewed' if candidate.get('reviewed') else 'UNREVIEWED'})")
-        print(f"{plugin_id}\n  pinned  {entry['approved_commit'][:12]}  ({entry['ref']})"
-              f"\n  remote  {entry['remote']}\n  status  {state}")
+        if cstate == "malformed":
+            state = f"MALFORMED CANDIDATE — {safe_text(reason, 200)}"
+        elif candidate is not None:
+            state = (f"update {short_commit(candidate.get('commit'))} "
+                     f"({'reviewed' if candidate.get('reviewed') is True else 'UNREVIEWED'})")
+        print(f"{name}"
+              f"\n  pinned  {short_commit(entry.get('approved_commit'))}"
+              f"  ({registry_field(entry, 'ref')})"
+              f"\n  remote  {registry_field(entry, 'remote')}"
+              f"\n  status  {state}")
     return 0
 
 
@@ -2014,54 +2181,66 @@ def cmd_summary(args) -> int:
     """
     reg = load_registry()
     enabled = enabled_plugin_ids()
-    managed, problems = [], []
+    managed, problems, known = [], [], set()
     for plugin_id, entry in sorted(reg["plugins"].items()):
         if not isinstance(entry, dict):
             continue
-        candidate = entry_candidate(entry)
-        pinned = entry.get("approved_commit") or ""
+        known.add(plugin_id)      # the raw key, to match a directory name below
+        cstate, candidate, creason = candidate_state(entry)
+        pinned = entry.get("approved_commit")
         drift = bool(entry.get("drift"))
-        if drift:
+        malformed = cstate == "malformed"
+        # A candidate the guard cannot read is surfaced through the existing
+        # problem presentation rather than a new one: the widget already renders
+        # "drift" in the urgent colour with its reason, and an entry that cannot
+        # be interpreted must never show as "ok" or "reviewed".
+        if drift or malformed:
             state = "drift"
-        elif candidate:
-            state = "reviewed" if candidate.get("reviewed") else "update"
+        elif candidate is not None:
+            state = "reviewed" if candidate.get("reviewed") is True else "update"
         else:
             state = "ok"
+        reasons = []
+        if drift:
+            reasons.append(registry_field(entry, "drift_reason", 400, absent=""))
+        if malformed:
+            reasons.append("registry candidate state is malformed: "
+                           + safe_text(creason, 200))
+        # Same treatment as `list`: these strings come out of an editable file
+        # and are rendered by the bar widget, so a wrong type must not raise and
+        # a control character must not survive the trip.
         managed.append({
-            "id": plugin_id,
+            "id": safe_text(plugin_id, 120),
             "state": state,
-            "drift_reason": entry.get("drift_reason", "") if drift else "",
-            "pinned": pinned[:12],
-            "pinned_full": pinned,
-            "ref": entry.get("ref", ""),
-            "remote": entry.get("remote", ""),
-            "candidate": (candidate or {}).get("commit", "")[:12],
-            "reviewed": bool((candidate or {}).get("reviewed")),
-            "last_checked": entry.get("last_checked", ""),
+            "drift_reason": ". ".join(r for r in reasons if r),
+            "pinned": short_commit(pinned),
+            "pinned_full": pinned if isinstance(pinned, str) else "",
+            "ref": registry_field(entry, "ref"),
+            "remote": registry_field(entry, "remote"),
+            "candidate": short_commit(candidate["commit"]) if candidate else "",
+            "reviewed": candidate is not None and candidate.get("reviewed") is True,
+            "last_checked": registry_field(entry, "last_checked", 40, absent=""),
             "installed": (PLUGINS_DIR / plugin_id).is_dir(),
             "enabled": plugin_id in enabled,
-            "rollback_available": bool(
-                [h for h in (entry.get("history") or [])
-                 if isinstance(h, dict) and isinstance(h.get("commit"), str)]
-            ),
+            "rollback_available": bool(entry_history(entry)),
         })
         if state == "drift":
             problems.append(plugin_id)
 
-    known = {m["id"] for m in managed}
+    # Directory names chosen by whoever created the folder; sanitized here as
+    # well as pinned to PlainText at the widget's sink.
     unmanaged = [
-        {"id": p, "enabled": p in enabled}
+        {"id": safe_text(p, 120), "enabled": p in enabled}
         for p in installed_plugin_ids() if p not in known
     ]
 
-    timer_active = False
     try:
-        timer_active = subprocess.run(
-            ["systemctl", "--user", "is-active", "omarchy-guard-check.timer"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.strip() == "active"
-    except (OSError, subprocess.SubprocessError):
-        pass
+        timer_active = _unit_is_active(TIMER_UNIT_NAME)
+    except GuardError:
+        # A read-only snapshot must not fail. An undeterminable state is
+        # reported as "not running", which is the direction that prompts a look
+        # rather than the one that quietly reassures.
+        timer_active = False
 
     summary = {
         "managed": managed,
@@ -2120,6 +2299,148 @@ def cmd_remove(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# Filesystem primitives
+#
+# Shared by the systemd-unit installer below and the widget installer further
+# down. Both have the same problem: a path they are about to write to may be a
+# symlink, or may be replaced by one between the check and the write. Every
+# helper here is named relative to a pinned directory descriptor for that
+# reason, and none of them ever follows a link.
+# --------------------------------------------------------------------------
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """os.write may write fewer bytes than asked; loop until the buffer is out."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write while staging the widget")
+        view = view[written:]
+
+
+def _open_dir_nofollow(name, dir_fd: int | None = None) -> int:
+    """Open a directory, refusing a symlink or a non-directory at that name.
+
+    A descriptor names an inode, not a path. Everything below writes and renames
+    relative to one of these rather than to a pathname, so a directory that is
+    replaced — with a symlink, or with somebody else's directory — after it was
+    inspected cannot redirect the operation somewhere new. O_NOFOLLOW on the
+    final file alone is not enough: it only refuses a link at the last component,
+    which leaves every intermediate directory as a usable redirect.
+    """
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+
+
+def _pin_failure_message(path: Path, exc: OSError) -> str:
+    """Why a directory could not be pinned, said in the terms that matter.
+
+    O_DIRECTORY|O_NOFOLLOW on a symlink-to-a-directory reports ENOTDIR on Linux
+    rather than ELOOP, so the errno alone cannot tell "there is a link here"
+    from "there is a file here" — and those call for different fixes. Ask lstat.
+    """
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            return (f"{path} is a symlink; refusing to work through it. "
+                    "Remove it by hand if you trust where it points.")
+    except OSError:
+        pass
+    if exc.errno == errno.ENOTDIR:
+        return f"{path} is not a directory; refusing to install into it"
+    return f"could not open {path}: {exc}"
+
+
+def _read_file_at(dir_fd: int, name: str, limit: int = 4 << 20) -> bytes:
+    """Read a regular file named relative to `dir_fd`, never through a symlink.
+
+    O_NONBLOCK matters as much as O_NOFOLLOW here: opening a FIFO for reading
+    blocks until a writer appears, so a FIFO left at a unit path would hang
+    `install-timer` forever rather than failing. With O_NONBLOCK the open
+    returns, and fstat on the descriptor that was actually opened — not a
+    separate lstat of the name — decides whether there is anything to read.
+    """
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{name} is not a regular file")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"{name} is larger than the bundled copy")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
+def _walk_at(dir_fd: int, prefix: str = "") -> list[str]:
+    """Every non-directory entry under `dir_fd`, relative, never following links."""
+    found: list[str] = []
+    for entry in os.scandir(dir_fd):
+        rel = prefix + entry.name
+        if entry.is_dir(follow_symlinks=False):
+            sub = _open_dir_nofollow(entry.name, dir_fd=dir_fd)
+            try:
+                found.extend(_walk_at(sub, rel + "/"))
+            finally:
+                os.close(sub)
+        else:
+            found.append(rel)
+    return found
+
+
+def _rmtree_at(dir_fd: int, name: str) -> None:
+    """Remove our own staging tree, named relative to `dir_fd`.
+
+    Never follows a symlink and never falls back to a pathname, so this can only
+    delete inside the directory it was handed. Used for the staging directory
+    alone — a name this process created with mkdir(2) and an unguessable suffix.
+    A published target is never removed here, by any path.
+    """
+    try:
+        fd = _open_dir_nofollow(name, dir_fd=dir_fd)
+    except OSError:
+        return                       # already gone, or not a plain directory
+    try:
+        for entry in os.scandir(fd):
+            if entry.is_dir(follow_symlinks=False):
+                _rmtree_at(fd, entry.name)
+            else:
+                try:
+                    os.unlink(entry.name, dir_fd=fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _make_private_dir(dir_fd: int, prefix: str) -> str:
+    """Create a 0700 directory with an unguessable name, relative to `dir_fd`.
+
+    mkdir(2) is the claim: it fails if the name is taken, so a name pre-planted
+    as a symlink by anyone who can write to the plugins directory is refused
+    rather than written through. Returns the bare name, never a path — the
+    caller only ever uses it against the descriptor it was created under.
+    """
+    for _ in range(64):
+        name = prefix + secrets.token_hex(8)
+        try:
+            os.mkdir(name, 0o700, dir_fd=dir_fd)
+            return name
+        except FileExistsError:
+            continue
+    raise GuardError("could not create a private staging directory")
+
+
 SERVICE_UNIT = """\
 [Unit]
 Description=Omarchy Guard — check enrolled plugins for upstream updates
@@ -2143,40 +2464,532 @@ Persistent=true
 WantedBy=timers.target
 """
 
+# A durable, in-file statement of ownership. `install-timer` replaces a unit
+# only when it can show the guard wrote it, and a comment line is the only
+# record that survives in the place it has to be checked — the file itself.
+# systemd ignores '#' lines, so this changes nothing about how the unit runs.
+GUARD_UNIT_MARKER = "# Written by omarchy-guard — safe to delete; install-timer recreates it."
+
+# Unit text this guard shipped before the ownership marker existed. All FROZEN:
+# none of these is written any more, they exist only so a unit an earlier
+# release wrote is still recognised as ours and can be upgraded in place.
+# Editing one would make that release's unit unrecognisable, and install-timer
+# would then refuse to touch its own file with "was not written by
+# omarchy-guard". Add a new frozen constant instead when the format changes
+# again, exactly as TREE_DIGESTS retains its older algorithms.
+PREVIOUS_SERVICE_UNIT = """\
+[Unit]
+Description=Omarchy Guard — check enrolled plugins for upstream updates
+Documentation=man:omarchy-guard(1)
+
+[Service]
+Type=oneshot
+ExecStart="{exe}" check --notify
+"""
+
+# Earlier still: before the ExecStart path was quoted. Found on a real
+# installation while testing this change, which is the whole argument for
+# keeping old formats rather than assuming only one predecessor exists.
+PREVIOUS_SERVICE_UNIT_UNQUOTED = """\
+[Unit]
+Description=Omarchy Guard — check enrolled plugins for upstream updates
+Documentation=man:omarchy-guard(1)
+
+[Service]
+Type=oneshot
+ExecStart={exe} check --notify
+"""
+
+PREVIOUS_TIMER_UNIT = """\
+[Unit]
+Description=Daily Omarchy Guard plugin update check
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+# Every unit text this build will recognise as its own, newest first.
+RECOGNISED_SERVICE_UNITS = (PREVIOUS_SERVICE_UNIT, PREVIOUS_SERVICE_UNIT_UNQUOTED)
+RECOGNISED_TIMER_UNITS = (PREVIOUS_TIMER_UNIT,)
+
+
+def _unit_text(template: str, **fields: str) -> str:
+    """A unit as this build writes it: the ownership marker first."""
+    return GUARD_UNIT_MARKER + "\n" + template.format(**fields)
+
+
+def _plausible_guard_exec_path(exe: str, quoted: bool) -> bool:
+    """Could omarchy-guard have written this ExecStart path?
+
+    The template match below is exact apart from this one field, so this is the
+    only place a legacy unit's contents are not fixed text. Require what
+    install-timer would itself have produced: an absolute path whose final
+    component is this executable, carrying none of the characters
+    require_unit_exec_path refuses.
+
+    Whitespace is rejected only in the unquoted legacy form, where a space
+    starts an argument and `/x/omarchy-guard --evil` would otherwise read as
+    "the path". The quoted form is bounded by its quotes and has always
+    supported paths with spaces, so refusing them there would strand exactly
+    the installs this recognition exists to upgrade.
+    """
+    if not exe.startswith("/") or exe != exe.strip():
+        return False
+    if any(ch in exe for ch in UNIT_PATH_FORBIDDEN):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in exe):
+        return False
+    if not quoted and any(ch.isspace() for ch in exe):
+        return False
+    return exe.rsplit("/", 1)[-1] == CLI_LINK_NAME
+
+
+def _matches_unit_template(text: str, template: str) -> bool:
+    """Is `text` exactly this template, with `{exe}` standing for a guard path?
+
+    The path is the only part that legitimately varies between installs. It is
+    captured rather than merely skipped so it can be checked: the quoted form is
+    bounded by its quotes, but the unquoted legacy form is bounded only by the
+    rest of the line, where a permissive pattern would happily accept
+    "/bin/sh -c evil #" as "the path".
+    """
+    parts = [re.escape(part) for part in template.split("{exe}")]
+    if len(parts) == 1:
+        return re.fullmatch(parts[0], text) is not None
+    match = re.fullmatch(r'([^"\n]*)'.join(parts), text)
+    if match is None:
+        return False
+    quoted = '"{exe}"' in template
+    return all(_plausible_guard_exec_path(g, quoted) for g in match.groups())
+
+
+def _unit_is_guard_owned(text: str, previous_templates: tuple[str, ...]) -> bool:
+    """Did omarchy-guard write this unit file?
+
+    Two ways to be sure, and nothing else counts: the ownership marker this
+    build writes, or an exact match against one of the formats shipped before
+    that marker existed. Anything else is somebody else's file. Replacement
+    happens by rename, so even a recognised unit is never written into — a
+    hardlink planted at the unit's name cannot be used to reach another file.
+    """
+    return (text.startswith(GUARD_UNIT_MARKER)
+            or any(_matches_unit_template(text, t) for t in previous_templates))
+
+
+def _install_unit_file(dir_fd: int, name: str, content: str,
+                       previous_templates: tuple[str, ...], unit_dir: Path) -> str:
+    """Write one unit file, replacing only a unit this guard itself wrote.
+
+    Path.write_text would open the name O_CREAT|O_TRUNC and follow whatever is
+    there: a symlink at ~/.config/systemd/user/omarchy-guard-check.service
+    pointing at any file the user can write would be truncated and replaced with
+    a systemd unit. Every step here is taken relative to a pinned directory
+    descriptor, refuses anything that is not a plain regular file, refuses
+    contents the guard cannot show it wrote, and lands as an atomic rename.
+    """
+    path = unit_dir / name
+    data = content.encode("utf-8")
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise GuardError(f"could not inspect {path}: {exc}") from exc
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise GuardError(
+                f"{path} is a symlink; refusing to write a unit through it. Remove "
+                "it by hand, then re-run: omarchy-guard install-timer")
+        if not stat.S_ISREG(st.st_mode):
+            raise GuardError(
+                f"{path} exists and is not a regular file; refusing to replace it. "
+                "Move it aside by hand, then re-run: omarchy-guard install-timer")
+        try:
+            existing = _read_file_at(dir_fd, name)
+        except OSError as exc:
+            raise GuardError(f"could not read {path}: {exc}") from exc
+        if existing == data:
+            return "unchanged"
+        existing_text = existing.decode("utf-8", "replace")
+        if not _unit_is_guard_owned(existing_text, previous_templates):
+            raise GuardError(
+                f"{path} already exists and was not written by omarchy-guard; "
+                "refusing to overwrite it. Move it aside by hand, then re-run: "
+                "omarchy-guard install-timer")
+
+    tmp = f".{name}.guardtmp.{secrets.token_hex(8)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o644, dir_fd=dir_fd)
+    except OSError as exc:
+        raise GuardError(f"could not create a temporary unit file in {unit_dir}: {exc}") from exc
+    try:
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException as exc:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)      # never leave a stray .guardtmp
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            raise GuardError(f"could not write {path}: {exc}") from exc
+        raise
+    os.fsync(dir_fd)
+    return "installed" if st is None else "replaced"
+
+
+# Every file the installed widget needs at runtime. Panel.qml does
+# `import "ExeFallback.js"`, so omitting it produces a plugin that validates
+# (the manifest entry point exists) but fails to load — the QML import resolves
+# against the installed directory, not the source repo.
+WIDGET_COPY_FILES = (
+    "manifest.json",
+    "widget/BarWidget.qml",
+    "widget/Panel.qml",
+    "widget/ExeFallback.js",
+)
+
+
+RENAME_NOREPLACE = 1 << 0
+
+RENAMEAT2_UNSUPPORTED = (
+    "this kernel or filesystem does not provide renameat2(RENAME_NOREPLACE), "
+    "which is the only operation that can publish the widget directory in one "
+    "step. There is deliberately no fallback: claiming the name with mkdir and "
+    "moving files in afterwards has to delete a destination pathname on failure, "
+    "and that pathname may no longer be the directory that was created. Nothing "
+    "was changed; install the widget by hand if you need it"
+)
+
+
+def _renameat2_noreplace(old_dir_fd: int, old_name: str,
+                         new_dir_fd: int, new_name: str) -> None:
+    """Rename, failing rather than replacing an existing destination.
+
+    Both ends are named relative to a pinned directory descriptor rather than by
+    path, so neither side can be redirected by a directory swapped underneath
+    this call.
+
+    Plain os.rename() replaces an empty destination directory, which is exactly
+    the concurrent-installer case that must not be silently won. renameat2 with
+    RENAME_NOREPLACE makes "create or fail" a single atomic step.
+
+    Raises FileExistsError if the destination exists, and GuardError when libc,
+    the kernel or the filesystem cannot provide the flag — failing closed rather
+    than degrading to a weaker publication path.
+    """
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        rename2 = libc.renameat2
+    except (OSError, AttributeError) as exc:
+        raise GuardError(RENAMEAT2_UNSUPPORTED) from exc
+    rename2.argtypes = [ctypes.c_int, ctypes.c_char_p,
+                        ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if rename2(old_dir_fd, os.fsencode(old_name),
+               new_dir_fd, os.fsencode(new_name), RENAME_NOREPLACE) == 0:
+        return
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), new_name)
+    if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTTY, errno.EOPNOTSUPP):
+        raise GuardError(RENAMEAT2_UNSUPPORTED)
+    raise OSError(err, os.strerror(err), new_name)
+
+
+def _publish_staged_widget(dir_fd: int, stage_name: str, target_name: str) -> None:
+    """Publish a fully staged directory under its final name, or not at all.
+
+    One atomic renameat2(RENAME_NOREPLACE) relative to the pinned plugins
+    directory. Either the complete widget appears at its final name in a single
+    step, or nothing appears and the staging directory is cleaned up.
+
+    There is no second path. The previous fallback claimed the name with mkdir
+    and moved files in one by one, which meant a failure part-way had to delete
+    the destination — a recursive removal of a pathname that may have been
+    replaced between the mkdir and the failure, with the errors swallowed.
+    Refusing to install is recoverable; that is not.
+    """
+    _renameat2_noreplace(dir_fd, stage_name, dir_fd, target_name)
+
+
+def _stage_payload(stage_fd: int, payload: dict[str, bytes]) -> None:
+    """Write every payload file under `stage_fd`, one pinned directory at a time.
+
+    Each intermediate component is created and then re-opened with
+    O_DIRECTORY|O_NOFOLLOW, so a directory replaced by a symlink between those
+    two steps fails the open rather than redirecting the write out of staging.
+
+    Durability is bottom-up. A file's contents are synced when it is written,
+    but a *directory entry* only becomes durable when the directory holding it
+    is synced, and a child has to be durable before the parent that names it —
+    otherwise a crash between the rename and the next sync can leave a published
+    plugin directory whose `widget/` exists but is empty. So every directory
+    this function created entries in is synced deepest-first, ending with the
+    staging root, before the caller renames it into place.
+    """
+    dirs: dict[str, int] = {"": stage_fd}      # relative directory -> pinned fd
+    opened: list[int] = []
+    try:
+        for rel, data in sorted(payload.items()):
+            parts = rel.split("/")
+            cur, prefix = stage_fd, ""
+            for component in parts[:-1]:
+                prefix = f"{prefix}/{component}" if prefix else component
+                if prefix not in dirs:
+                    try:
+                        os.mkdir(component, 0o755, dir_fd=cur)
+                    except FileExistsError:
+                        pass
+                    dirs[prefix] = _open_dir_nofollow(component, dir_fd=cur)
+                    opened.append(dirs[prefix])
+                cur = dirs[prefix]
+            # O_EXCL: never follow or reuse anything already at this path.
+            fd = os.open(parts[-1],
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o644, dir_fd=cur)
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+        # Deepest first: "widget" (depth 0) before the staging root (-1).
+        for prefix in sorted(dirs, key=lambda k: k.count("/") if k else -1,
+                             reverse=True):
+            os.fsync(dirs[prefix])
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+def _guard_root() -> Path:
+    """The directory holding this executable and its manifest/widget files."""
+    return Path(__file__).resolve().parent
+
+
+def _widget_payload(root: Path) -> dict[str, bytes]:
+    """The exact bytes a manual install is allowed to place in the plugin dir.
+
+    Exactly WIDGET_COPY_FILES — the manifest, both QML files and the JS module
+    Panel.qml imports — and nothing else: never the CLI, never .git, never tests.
+    A manual install must stay a plain, non-git, CLI-free copy so `omarchy plugin
+    update` has nothing to fast-forward. Every runtime dependency has to be in
+    that tuple: the QML import resolves against the *installed* directory, so a
+    missing one produces a plugin that validates and then fails to load.
+    """
+    payload = {}
+    for rel in WIDGET_COPY_FILES:
+        src = root / rel
+        if not src.is_file() or src.is_symlink():
+            raise GuardError(f"missing or non-regular widget source file: {src}")
+        payload[rel] = src.read_bytes()
+    return payload
+
+
+def _copy_matches(target_fd: int, payload: dict[str, bytes]) -> tuple[bool, list[str]]:
+    """Does the pinned target directory hold exactly this payload, and nothing else?
+
+    Read through `target_fd` rather than by path so the directory cannot be
+    swapped between this comparison and the decision it feeds — that decision is
+    whether to hand the contents to `omarchy plugin enable`.
+    """
+    differences = []
+    for rel, data in sorted(payload.items()):
+        parts = rel.split("/")
+        opened: list[int] = []
+        try:
+            cur = target_fd
+            for component in parts[:-1]:
+                cur = _open_dir_nofollow(component, dir_fd=cur)
+                opened.append(cur)
+            st = os.lstat(parts[-1], dir_fd=cur)
+            if not stat.S_ISREG(st.st_mode):
+                differences.append(f"{rel} is missing or not a regular file")
+            elif _read_file_at(cur, parts[-1]) != data:
+                differences.append(f"{rel} differs from the bundled copy")
+        except OSError:
+            differences.append(f"{rel} is missing or not a regular file")
+        finally:
+            for extra in opened:
+                os.close(extra)
+    try:
+        unexpected = sorted(p for p in _walk_at(target_fd) if p not in payload)
+    except OSError as exc:
+        return False, [f"could not inspect the installed copy: {exc}"]
+    if unexpected:
+        differences.append("unexpected files present: "
+                           + ", ".join(safe_text(n, 80) for n in unexpected[:5]))
+    return (not differences), differences
+
 
 def install_bar_widget() -> tuple[bool, str]:
-    """Symlink the bundled bar widget into Omarchy's plugin dir and enable it.
+    """Place the bar widget in Omarchy's plugin dir as a plain, non-git copy.
 
-    Installed as a symlink to the repo's widget/ directory rather than via
-    `omarchy plugin add`, so it stays a plain non-git copy — consistent with
-    the guard's own trust model — instead of something `omarchy plugin
-    update` could fast-forward out from under it.
+    Deliberately not a symlink: `omarchy-plugin-validate` refuses symlinks
+    anywhere inside a plugin folder, and a link to the repo root would expose
+    this repository's .git to a directory the shell treats as trusted.
+
+    Nothing here ever overwrites. Re-running `install-timer` must not silently
+    replace a widget the user edited, nor clobber a marketplace checkout that
+    legitimately occupies the same id.
     """
-    widget_src = Path(__file__).resolve().parent / "widget"
-    manifest_path = widget_src / "manifest.json"
+    root = _guard_root()
+    manifest_path = root / "manifest.json"
     if not manifest_path.is_file():
-        return False, f"no widget/manifest.json found next to {widget_src.parent}; skipping bar widget"
+        return False, f"no manifest.json found next to {root}; skipping bar widget"
     try:
         widget_id = json.loads(manifest_path.read_text(encoding="utf-8"))["id"]
+        require_plugin_id(widget_id)
     except (ValueError, KeyError) as exc:
-        return False, f"could not read widget manifest: {exc}"
+        return False, f"could not read the manifest: {exc}"
+    except GuardError as exc:
+        return False, f"the manifest declares an unusable plugin id: {exc}"
 
     plugins_dir = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "omarchy/plugins"
-    plugins_dir.mkdir(parents=True, exist_ok=True)
-    link = plugins_dir / widget_id
-    if link.is_symlink() or link.exists():
-        if link.resolve() != widget_src.resolve():
-            return False, f"{link} already exists and points elsewhere; leaving it alone"
-    else:
-        link.symlink_to(widget_src)
+    target = plugins_dir / widget_id
+    try:
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"could not create {plugins_dir}: {exc}"
 
+    # Pin the plugin root before anything is inspected or written. A symlinked
+    # or non-directory plugin root is refused outright rather than followed, and
+    # every step below names its target relative to this descriptor, so the root
+    # cannot be swapped underneath the install afterwards.
+    try:
+        plugins_fd = _open_dir_nofollow(plugins_dir)
+    except OSError as exc:
+        return False, _pin_failure_message(plugins_dir, exc)
+    try:
+        return _install_widget_under(plugins_fd, plugins_dir, widget_id, target, root)
+    finally:
+        os.close(plugins_fd)
+
+
+def _install_widget_under(plugins_fd: int, plugins_dir: Path, widget_id: str,
+                          target: Path, root: Path) -> tuple[bool, str]:
+    """The body of install_bar_widget, with the plugin root already pinned."""
+    try:
+        st = os.lstat(widget_id, dir_fd=plugins_fd)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        return False, f"could not inspect {target}: {exc}"
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            return False, (f"{target} is a symlink; refusing to install through it. "
+                           "Remove it by hand if it is a stale manual install.")
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"{target} exists and is not a directory; refusing to replace it"
+        try:
+            target_fd = _open_dir_nofollow(widget_id, dir_fd=plugins_fd)
+        except OSError as exc:
+            return False, f"could not inspect {target}: {exc}"
+        try:
+            return _inspect_existing_widget(target_fd, widget_id, target, root)
+        finally:
+            os.close(target_fd)
+
+    try:
+        payload = _widget_payload(root)
+    except GuardError as exc:
+        return False, str(exc)
+
+    # Stage under an unguessable 0700 name created with mkdir(2) relative to the
+    # pinned root. A predictable path (e.g. one derived from the pid) can be
+    # pre-created as a symlink by anyone who can write to plugins_dir, and every
+    # write through it would then land wherever that link points.
+    try:
+        stage_name = _make_private_dir(plugins_fd, ".guardstage.")
+    except (GuardError, OSError) as exc:
+        return False, f"could not stage the widget in {plugins_dir}: {exc}"
+    try:
+        stage_fd = _open_dir_nofollow(stage_name, dir_fd=plugins_fd)
+        try:
+            _stage_payload(stage_fd, payload)   # syncs the tree bottom-up
+        finally:
+            os.close(stage_fd)
+        _publish_staged_widget(plugins_fd, stage_name, widget_id)
+        os.fsync(plugins_fd)      # the rename itself must survive a crash
+    except FileExistsError:
+        return False, (f"{target} appeared while installing; leaving it alone. "
+                       "Inspect what is now there before reinstalling.")
+    except GuardError as exc:
+        return False, f"could not place the widget at {target}: {exc}"
+    except OSError as exc:
+        return False, f"could not place the widget at {target}: {exc}"
+    finally:
+        # Only ever the staging directory this process created, never the target.
+        _rmtree_at(plugins_fd, stage_name)
+
+    return _enable_widget(widget_id, f"Bar widget installed at {target}")
+
+
+def _inspect_existing_widget(target_fd: int, widget_id: str, target: Path,
+                             root: Path) -> tuple[bool, str]:
+    """Decide what to do about a directory already sitting at the widget's id."""
+    # A git checkout sitting at this id is only *our* marketplace installation
+    # if this running executable is inside it. Any other checkout — a fork, a
+    # half-finished clone, someone else's plugin that claimed the id — is left
+    # strictly alone: enabling it would hand the shell code this install never
+    # verified, on nothing more than the presence of a .git directory.
+    try:
+        os.lstat(".git", dir_fd=target_fd)
+        has_git = True
+    except OSError:
+        has_git = False
+    if has_git:
+        # Compared by inode through the descriptor already open on the target,
+        # so this answers "is the directory I am holding the one I run from?"
+        # rather than "did two pathnames resolve the same way a moment ago".
+        try:
+            is_self = os.path.samestat(os.fstat(target_fd), os.stat(root))
+        except OSError:
+            is_self = False
+        if is_self:
+            return _enable_widget(
+                widget_id, f"{target} is this marketplace checkout; left intact")
+        return False, (
+            f"{target} is a git checkout that is not this installation "
+            f"(this guard runs from {root}); leaving it untouched. Enable it "
+            f"deliberately with: omarchy plugin enable {widget_id}"
+        )
+
+    try:
+        payload = _widget_payload(root)
+    except GuardError as exc:
+        return False, str(exc)
+
+    same, differences = _copy_matches(target_fd, payload)
+    if same:
+        return _enable_widget(widget_id, f"{target} already holds this widget copy")
+    return False, (
+        f"{target} already exists with different contents; refusing to overwrite "
+        f"({differences[0]}). Inspect it, then remove it by hand to reinstall."
+    )
+
+
+def _enable_widget(widget_id: str, what: str) -> tuple[bool, str]:
     subprocess.run(["omarchy-shell", "shell", "rescanPlugins"], check=False, timeout=30)
     result = subprocess.run(["omarchy", "plugin", "enable", widget_id, "right"],
                             check=False, timeout=30, capture_output=True, text=True)
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()[:300]
-        return False, f"symlinked but `omarchy plugin enable` failed: {detail}"
-    return True, f"Bar widget enabled: {widget_id} (top bar, right)"
+        detail = safe_text((result.stderr or result.stdout or "").strip(), 300)
+        return False, f"{what}, but `omarchy plugin enable` failed: {detail}"
+    return True, f"{what}; enabled {widget_id} (top bar, right)"
 
 
 # systemd processes an ExecStart line after splitting it, so quoting the path is
@@ -2208,11 +3021,24 @@ def cmd_install_timer(args) -> int:
     if not Path(exe).is_file():
         raise GuardError(f"cannot locate the guard executable at {exe}")
     require_unit_exec_path(exe)
-    unit_dir = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "systemd/user"
-    unit_dir.mkdir(parents=True, exist_ok=True)
-    (unit_dir / "omarchy-guard-check.service").write_text(
-        SERVICE_UNIT.format(exe=exe), encoding="utf-8")
-    (unit_dir / "omarchy-guard-check.timer").write_text(TIMER_UNIT, encoding="utf-8")
+    unit_dir = _unit_dir()
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise GuardError(f"could not create {unit_dir}: {exc}") from exc
+    try:
+        unit_fd = _open_dir_nofollow(unit_dir)
+    except OSError as exc:
+        raise GuardError(_pin_failure_message(unit_dir, exc)) from exc
+    try:
+        for name, content, previous in (
+            (SERVICE_UNIT_NAME, _unit_text(SERVICE_UNIT, exe=exe),
+             RECOGNISED_SERVICE_UNITS),
+            (TIMER_UNIT_NAME, _unit_text(TIMER_UNIT), RECOGNISED_TIMER_UNITS),
+        ):
+            _install_unit_file(unit_fd, name, content, previous, unit_dir)
+    finally:
+        os.close(unit_fd)
     # Both calls are checked. Reporting "installed and enabled" after systemctl
     # failed would leave the user believing a daily integrity check is running
     # when nothing is scheduled — the one failure mode this command must not have,
@@ -2240,6 +3066,410 @@ def cmd_install_timer(args) -> int:
     ok, message = install_bar_widget()
     print(message if ok else f"Bar widget not installed: {message}")
 
+    return 0
+
+
+CLI_LINK_NAME = "omarchy-guard"
+TIMER_UNIT_NAME = "omarchy-guard-check.timer"
+SERVICE_UNIT_NAME = "omarchy-guard-check.service"
+GUARD_UNIT_NAMES = (TIMER_UNIT_NAME, SERVICE_UNIT_NAME)
+
+
+def _local_bin() -> Path:
+    return HOME / ".local/bin"
+
+
+def _unit_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "systemd/user"
+
+
+def _warn_if_not_on_path(directory: Path) -> None:
+    entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e]
+    if str(directory) not in entries:
+        print(f"Warning: {directory} is not on your $PATH; add it to run "
+              f"`{CLI_LINK_NAME}` by name.")
+
+
+def cmd_setup_cli(args) -> int:
+    """Expose this executable as ~/.local/bin/omarchy-guard.
+
+    Deliberately has no --force. The destination is a path in the user's own
+    bin directory that may hold something else entirely; overwriting it on a
+    flag is how a tool destroys an unrelated binary. A conflict is reported and
+    left for the user to resolve by hand, which is recoverable — an overwrite
+    is not.
+    """
+    exe = _guard_root() / CLI_LINK_NAME
+    if not exe.is_file():
+        raise GuardError(f"cannot locate the guard executable at {exe}")
+    exe = exe.resolve()
+
+    bin_dir = _local_bin()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    link = bin_dir / CLI_LINK_NAME
+
+    if link.is_symlink():
+        # resolve() on a dangling link yields a path that does not exist, so the
+        # dangling case is caught here rather than being mistaken for a match.
+        try:
+            current = link.resolve(strict=True)
+        except OSError:
+            raise GuardError(
+                f"{link} is a dangling symlink (points at {os.readlink(link)!r}, which "
+                "does not exist). Remove it by hand, then re-run: omarchy-guard setup-cli"
+            )
+        if current == exe:
+            print(f"{link} already points at this installation ({exe}).")
+            _warn_if_not_on_path(bin_dir)
+            return 0
+        raise GuardError(
+            f"{link} already points at {current}, not this installation ({exe}). "
+            "Remove or repoint it by hand, then re-run: omarchy-guard setup-cli"
+        )
+
+    if link.exists():
+        kind = "directory" if link.is_dir() else "file"
+        raise GuardError(
+            f"{link} already exists and is a {kind}, not a symlink to this "
+            f"installation. Move it aside by hand, then re-run: omarchy-guard setup-cli"
+        )
+
+    try:
+        # os.symlink fails with FileExistsError if anything appears at this path
+        # between the checks above and now: the create is the atomic guard, the
+        # checks above only produce a better message.
+        os.symlink(exe, link)
+    except FileExistsError:
+        raise GuardError(
+            f"{link} appeared while linking; refusing to overwrite it. "
+            "Inspect it by hand, then re-run: omarchy-guard setup-cli"
+        )
+    except OSError as exc:
+        raise GuardError(f"could not create {link}: {exc}")
+
+    print(f"Linked {link} -> {exe}")
+    _warn_if_not_on_path(bin_dir)
+    return 0
+
+
+def cmd_uninstall_cli(args) -> int:
+    """Remove ~/.local/bin/omarchy-guard, but only if it is our own link.
+
+    Removes the link, never the target: unlink() on a symlink deletes the link
+    itself, so the executable this command is running from is never at risk.
+    """
+    exe = (_guard_root() / CLI_LINK_NAME)
+    exe = exe.resolve() if exe.exists() else exe
+    link = _local_bin() / CLI_LINK_NAME
+
+    if not link.is_symlink() and not link.exists():
+        print(f"{link} is not present; nothing to remove.")
+        return 0
+
+    if not link.is_symlink():
+        kind = "directory" if link.is_dir() else "regular file"
+        raise GuardError(
+            f"{link} is a {kind}, not a symlink created by setup-cli; refusing to "
+            "delete it. Remove it by hand if you are sure."
+        )
+
+    try:
+        current = link.resolve(strict=True)
+    except OSError:
+        raise GuardError(
+            f"{link} is a dangling symlink (points at {os.readlink(link)!r}); refusing "
+            "to delete it, since it is not verifiably ours. Remove it by hand."
+        )
+    if current != exe:
+        raise GuardError(
+            f"{link} points at {current}, not this installation ({exe}); refusing to "
+            "delete another installation's link."
+        )
+
+    try:
+        # unlink() never follows the link, so only this path is removed.
+        link.unlink()
+    except OSError as exc:
+        raise GuardError(f"could not remove {link}: {exc}")
+    print(f"Removed {link} (the executable at {exe} was left in place).")
+    return 0
+
+
+def _remove_unit_file(dir_fd: int, name: str, unit_dir: Path,
+                      problems: list[str]) -> str:
+    """Delete exactly one unit file, refusing anything that is not a plain file.
+
+    Inspected and unlinked through the same pinned directory descriptor, so the
+    file that was checked is the file that is removed.
+    """
+    path = unit_dir / name
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "absent"
+    except OSError as exc:
+        problems.append(f"could not inspect {path}: {exc}")
+        return "failed"
+    if stat.S_ISLNK(st.st_mode):
+        problems.append(f"{path} is a symlink; refusing to delete through it")
+        return "refused"
+    if not stat.S_ISREG(st.st_mode):
+        problems.append(f"{path} is not a regular file; refusing to delete it")
+        return "refused"
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError as exc:
+        problems.append(f"could not remove {path}: {exc}")
+        return "failed"
+    return "removed"
+
+
+def _systemctl(*argv: str) -> subprocess.CompletedProcess:
+    """Run one systemctl --user command. Failing to run it at all is an error.
+
+    A missing binary or a timeout used to surface as an exception from deep
+    inside a command that had already decided what to delete; both now become a
+    GuardError the caller can treat as "state unknown".
+    """
+    try:
+        return subprocess.run(["systemctl", "--user", *argv],
+                              check=False, timeout=30, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise GuardError("systemctl is not installed, so the timer's state "
+                         "cannot be determined") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GuardError(f"systemctl {' '.join(argv)} timed out after 30s") from exc
+    except OSError as exc:
+        raise GuardError(f"could not run systemctl {' '.join(argv)}: {exc}") from exc
+
+
+def _systemctl_detail(proc, limit: int = 300) -> str:
+    """Whatever systemctl said, sanitized and bounded — it is subprocess output."""
+    text = " ".join(((getattr(proc, "stderr", "") or "")
+                     + " " + (getattr(proc, "stdout", "") or "")).split())
+    return safe_text(text, limit)
+
+
+# `systemctl is-active` prints one word and exits non-zero for anything that is
+# not "active", so the exit status alone cannot separate "this timer is not
+# running" from "the user bus could not be reached". The word carries the answer.
+# Anything unrecognised — no word, several words, a state this build has never
+# heard of — is uncertainty, and uncertainty must never be read as "nothing to do".
+_ACTIVE_WORDS = frozenset({"active", "activating", "reloading", "deactivating"})
+_INACTIVE_WORDS = frozenset({"inactive", "failed", "unknown"})
+
+# `systemctl is-enabled` reports the unit-file state. Only the states `disable`
+# can actually undo count as enabled here; "static", "indirect", "generated" and
+# "transient" are not enablement and `disable` would do nothing for them.
+_ENABLED_WORDS = frozenset({"enabled", "enabled-runtime",
+                            "linked", "linked-runtime", "alias"})
+_NOT_ENABLED_WORDS = frozenset({"disabled", "static", "indirect", "masked",
+                                "masked-runtime", "generated", "transient",
+                                "not-found"})
+
+
+def _systemctl_state_word(proc) -> str:
+    """The single state word systemctl printed, or '' if it printed anything else."""
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if len(lines) != 1 or len(lines[0].split()) != 1:
+        return ""
+    return lines[0].lower()
+
+
+def _systemctl_says_not_found(proc, unit: str) -> bool:
+    """Did systemctl say this unit has no unit file, as opposed to failing?
+
+    Matching "no such file or directory" alone is not enough: an unreachable
+    user bus says exactly the same thing ("Failed to connect to bus: No such
+    file or directory"), and reading *that* as "not enabled" is precisely the
+    confusion this function exists to prevent. The message has to be about the
+    unit — systemd's is "Failed to get unit file state for <unit>: No such file
+    or directory", older ones say "Unit <unit> could not be found."
+    """
+    err = " ".join((proc.stderr or "").split()).lower()
+    if "connect to bus" in err or "connection refused" in err:
+        return False
+    if unit.lower() not in err and "unit file state" not in err:
+        return False
+    return "no such file or directory" in err or "could not be found" in err
+
+
+def _uncertain(unit: str, verb: str, question: str, proc) -> GuardError:
+    word = _systemctl_state_word(proc)
+    detail = _systemctl_detail(proc)
+    return GuardError(
+        f"could not determine whether {unit} {question} (systemctl {verb} exited "
+        f"{proc.returncode} and " + (f"said {word!r}" if word else "printed no "
+        "recognisable state") + (f"; {detail}" if detail else "") + ")")
+
+
+def _unit_is_active(unit: str) -> bool:
+    """Is this unit running? Raises GuardError rather than guessing."""
+    proc = _systemctl("is-active", unit)
+    word = _systemctl_state_word(proc)
+    if word in _ACTIVE_WORDS:
+        # systemctl exits 0 only for a genuinely active unit; an "active" word
+        # alongside a failure exit is contradictory, not an answer.
+        if proc.returncode != 0 and word == "active":
+            raise _uncertain(unit, "is-active", "is running", proc)
+        return True
+    if word in _INACTIVE_WORDS:
+        return False
+    if not word and _systemctl_says_not_found(proc, unit):
+        return False
+    raise _uncertain(unit, "is-active", "is running", proc)
+
+
+def _unit_is_enabled(unit: str) -> bool:
+    """Is this unit enabled? Raises GuardError rather than guessing."""
+    proc = _systemctl("is-enabled", unit)
+    word = _systemctl_state_word(proc)
+    if word in _ENABLED_WORDS:
+        return True
+    if word in _NOT_ENABLED_WORDS:
+        return False
+    if not word and _systemctl_says_not_found(proc, unit):
+        return False      # no unit file at all: there is nothing to disable
+    raise _uncertain(unit, "is-enabled", "is enabled", proc)
+
+
+def cmd_uninstall_timer(args) -> int:
+    """Stop, disable and delete only the guard's own timer and service units.
+
+    Active and enabled are separate states and are handled separately: a timer
+    can be running while disabled (so deleting the unit files would leave it
+    running with nothing on disk to explain it), and it can be enabled while its
+    unit files are already gone. Both are asked about directly rather than
+    inferred from whether a file exists.
+
+    If stopping or disabling fails — or if systemd cannot be asked at all — the
+    unit files are deliberately KEPT. The files are what makes the timer
+    recoverable: `systemctl --user disable` can still be run by hand afterwards.
+    Deleting them after a failed or unverified stop would strand an active timer
+    with no unit to point at.
+
+    Uncertainty is not treated as "nothing to do". `is-active` and `is-enabled`
+    exit non-zero for a genuinely inactive or disabled unit *and* for a bus
+    error, a permission problem, a timeout or a missing systemctl, so the state
+    word is parsed instead of the exit code, and anything unrecognisable raises.
+    After stop and disable, both are asked again and must confirm the timer is
+    inactive and disabled before either unit file is deleted.
+
+    Idempotent when there is nothing to do; fail-closed on anything unexpected.
+    The registry, stored reports and every managed plugin are untouched.
+    """
+    unit_dir = _unit_dir()
+    problems: list[str] = []
+    did: list[str] = []
+
+    def keep_units(reason: str) -> GuardError:
+        return GuardError(
+            f"{reason}\n  Both unit files were KEPT in {unit_dir}, so the timer "
+            "stays recoverable. Fix the problem above, then re-run: "
+            "omarchy-guard uninstall-timer")
+
+    def report(lines: list[str]) -> None:
+        for line in lines:
+            print(f"  {line}")
+
+    try:
+        is_active = _unit_is_active(TIMER_UNIT_NAME)
+        is_enabled = _unit_is_enabled(TIMER_UNIT_NAME)
+    except GuardError as exc:
+        raise keep_units(str(exc)) from exc
+
+    # Stop first: a disabled-but-active timer still fires until it is stopped,
+    # and `disable` alone would not stop it.
+    if is_active:
+        proc = _systemctl("stop", TIMER_UNIT_NAME)
+        if proc.returncode != 0:
+            problems.append(f"systemctl stop failed (exit {proc.returncode}): "
+                            f"{_systemctl_detail(proc)}")
+        else:
+            did.append(f"stopped {TIMER_UNIT_NAME}")
+    else:
+        did.append("timer was not running")
+
+    if is_enabled:
+        proc = _systemctl("disable", TIMER_UNIT_NAME)
+        if proc.returncode != 0:
+            problems.append(f"systemctl disable failed (exit {proc.returncode}): "
+                            f"{_systemctl_detail(proc)}")
+        else:
+            did.append(f"disabled {TIMER_UNIT_NAME}")
+    else:
+        did.append("timer was not enabled")
+
+    # Destructive cleanup is gated on the timer actually being stopped and
+    # disabled. Keeping the units is the recoverable outcome.
+    if problems:
+        report(did)
+        raise keep_units("could not stop or disable the timer:\n  "
+                         + "\n  ".join(problems))
+
+    # Verify rather than assume. `stop` and `disable` can exit 0 while the unit
+    # is still active or still enabled — a triggering job, a drop-in, an alias
+    # left behind — and deleting the units then removes the only thing that
+    # could undo it later.
+    try:
+        still_active = _unit_is_active(TIMER_UNIT_NAME)
+        still_enabled = _unit_is_enabled(TIMER_UNIT_NAME)
+    except GuardError as exc:
+        report(did)
+        raise keep_units(
+            "the timer's state could not be confirmed after stopping and "
+            f"disabling it: {exc}") from exc
+    if still_active or still_enabled:
+        report(did)
+        state = " and ".join(s for s, on in (("still running", still_active),
+                                             ("still enabled", still_enabled)) if on)
+        raise keep_units(f"{TIMER_UNIT_NAME} is {state} even though stop and "
+                         "disable reported success")
+    did.append("confirmed the timer is inactive and disabled")
+
+    # Pin the unit directory: a symlink there would let a delete reach outside it.
+    try:
+        unit_fd = _open_dir_nofollow(unit_dir)
+    except FileNotFoundError:
+        unit_fd = None
+    except OSError as exc:
+        report(did)
+        raise keep_units(_pin_failure_message(unit_dir, exc)) from exc
+
+    try:
+        for name in GUARD_UNIT_NAMES:
+            outcome = ("absent" if unit_fd is None
+                       else _remove_unit_file(unit_fd, name, unit_dir, problems))
+            if outcome == "removed":
+                did.append(f"removed {name}")
+            elif outcome == "absent":
+                did.append(f"{name} was already absent")
+    finally:
+        if unit_fd is not None:
+            os.close(unit_fd)
+
+    try:
+        proc = _systemctl("daemon-reload")
+    except GuardError as exc:
+        problems.append(str(exc))
+    else:
+        if proc.returncode != 0:
+            problems.append(f"systemctl daemon-reload failed (exit {proc.returncode}): "
+                            f"{_systemctl_detail(proc)}")
+        else:
+            did.append("reloaded the systemd user manager")
+
+    report(did)
+
+    if problems:
+        raise GuardError(
+            "timer removal did not fully succeed:\n  "
+            + "\n  ".join(problems)
+            + "\n  Completed: " + "; ".join(did)
+        )
+
+    print("\nThe daily check timer is removed. Your registry, reports and pinned "
+          "plugins are untouched.")
     return 0
 
 
@@ -2274,10 +3504,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--notify", action="store_true")
     p.add_argument("--agent", choices=sorted(AGENT_PROFILES),
                    help="AI CLI to use for triage (default: $OMARCHY_GUARD_AGENT, "
-                        "else the first installed agent with confirmed read-only "
-                        "confinement, preferring claude)")
+                        "else the first installed agent with every host-safety "
+                        "guarantee confirmed, preferring claude)")
     p.add_argument("--allow-unsafe-agent", action="store_true",
-                   help="permit an agent without confirmed read-only confinement "
+                   help="permit an agent without confirmed host-safety guarantees "
                         f"({', '.join(sorted(UNSAFE_AGENTS))}); triage may then let the "
                         "reviewed repository run commands on this machine")
     p.set_defaults(func=cmd_review)
@@ -2319,6 +3549,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id")
     p.add_argument("--yes", "-y", action="store_true")
     p.set_defaults(func=cmd_remove)
+
+    p = sub.add_parser("setup-cli",
+                       help="link this executable as ~/.local/bin/omarchy-guard")
+    p.set_defaults(func=cmd_setup_cli)
+
+    p = sub.add_parser("uninstall-cli",
+                       help="remove ~/.local/bin/omarchy-guard if it points here")
+    p.set_defaults(func=cmd_uninstall_cli)
+
+    p = sub.add_parser("uninstall-timer",
+                       help="stop, disable and delete the daily systemd user timer")
+    p.set_defaults(func=cmd_uninstall_timer)
 
     p = sub.add_parser("install-timer", help="install the daily systemd user timer")
     p.set_defaults(func=cmd_install_timer)

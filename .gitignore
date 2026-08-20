@@ -3,3 +3,33 @@ __pycache__/
 
 # Personal/session working notes — never intended for the repo, public or not.
 HANDOFF.md
+
+# Agent configuration must never be committed to a plugin repository. Guard's
+# own audit renames these to QUARANTINED.* before a review and reports their
+# presence as a serious finding, and `omarchy plugin add` clones whatever is
+# tracked here straight into a directory the shell trusts. Most setups ignore
+# them through a global gitignore, but that is a per-machine setting; this
+# makes it a property of the repository.
+#
+# `.github` is deliberately NOT here even though the audit recognises it:
+# workflows are legitimate repository content and have to be committable.
+.claude/
+.claude.json
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+.cursor/
+.cursorrules
+.aider.conf.yml
+.windsurfrules
+AGENTS.md
+.codex/
+.grok/
+GROK.md
+.gemini/
+GEMINI.md
+.opencode/
+opencode.json
+opencode.jsonc
+.crush/
+crush.json

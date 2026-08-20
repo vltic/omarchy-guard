@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.vltic.guard",
   "name": "Extension Guard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "vltic",
   "license": "MIT",
   "homepage": "https://github.com/vltic/omarchy-guard",
@@ -11,7 +11,7 @@
     "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "BarWidget.qml"
+    "barWidget": "widget/BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Extension Guard",
@@ -23,7 +23,15 @@
       "refreshSeconds": 60
     },
     "schema": [
-      { "key": "refreshSeconds", "type": "integer", "label": "Refresh interval (seconds)", "min": 15, "max": 3600, "step": 15, "defaultValue": 60 }
+      {
+        "key": "refreshSeconds",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 15,
+        "max": 3600,
+        "step": 15,
+        "defaultValue": 60
+      }
     ]
   }
 }

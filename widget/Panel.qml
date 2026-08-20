@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "ExeFallback.js" as ExeFallback
 import qs.Commons
 import qs.Ui
 
@@ -37,8 +38,151 @@ Panel {
   property bool loaded: false
   property string loadError: ""
   property bool checking: false
+  property bool checkPending: false
+  property string checkError: ""
 
-  readonly property string guardExe: Quickshell.env("HOME") + "/.local/bin/omarchy-guard"
+  // ---- locating the guard executable ---------------------------------------
+  // Marketplace installs clone the whole repo into the plugin directory, so the
+  // CLI sits one level above this file; a manual install copies only the
+  // manifest, these QML files and the ExeFallback.js helper, and the CLI is
+  // wherever `setup-cli` linked it. Try bundled first, fall back to the user
+  // link, and remember whichever actually launched — never a shell string, so a
+  // path with spaces (or any other metacharacter) stays one argv element.
+  function urlToPath(u) {
+    var s = String(u)
+    if (s.indexOf("file://") === 0) s = s.substring(7)
+    // Qt percent-encodes the URL; a plugin directory containing spaces would
+    // otherwise arrive as "%20" and fail to execute.
+    try { return decodeURIComponent(s) } catch (e) { return s }
+  }
+
+  readonly property string pluginRoot: urlToPath(Qt.resolvedUrl("../"))
+  readonly property var exeCandidates: [
+    pluginRoot + "omarchy-guard",
+    Quickshell.env("HOME") + "/.local/bin/omarchy-guard"
+  ]
+  property int exeIndex: 0
+  readonly property string guardExe: exeCandidates[Math.min(exeIndex, exeCandidates.length - 1)]
+
+  // Quickshell's Process emits no `exited` when the command cannot be started
+  // (QProcess FailedToStart) — `running` simply drops back to false. So a
+  // missing bundled executable can never be recognised by an exit code; it is
+  // recognised by "stopped without ever having exited".
+  //
+  // That flag is per-process, not shared. One `exeSawExit` for both Processes
+  // meant a summary that exited normally could mask a check that never started
+  // (leaving the button stuck on "Checking…" forever), and a check that exited
+  // could suppress the summary's fallback. Each Process also carries the
+  // candidate index it was actually launched at, and a token that makes a
+  // deferred relaunch queued by a superseded attempt a no-op.
+  //
+  // All three are set by launchSummary/launchCheck immediately before
+  // `running = true`, never from an onRunningChanged handler: FailedToStart
+  // emits no running=true, so a handler-based reset is skipped on exactly the
+  // attempts that depend on it. Every `running = true` in this file goes
+  // through one of those two helpers for that reason.
+  property bool exeExhausted: false
+  property bool exeResolved: false
+
+  property bool summarySawExit: false
+  property int summaryLaunchIndex: 0
+  property int summaryToken: 0
+
+  property bool checkSawExit: false
+  property int checkLaunchIndex: 0
+  property int checkToken: 0
+
+  // Compare-and-set, so two processes discovering the same dead candidate
+  // advance past it once rather than skipping the next one.
+  function advanceExe(fromIndex) {
+    root.exeIndex = ExeFallback.advanceFrom(
+      root.exeIndex, fromIndex, root.exeCandidates.length)
+    return root.exeIndex > fromIndex
+  }
+
+  // The only two places `running = true` is assigned. Returns false when the
+  // Process was already running, so no caller can queue a duplicate launch.
+  function launchSummary() {
+    if (summaryProc.running) return false
+    var a = ExeFallback.beginAttempt(root.exeIndex, root.summaryToken)
+    root.summaryLaunchIndex = a.launchIndex
+    root.summarySawExit = a.sawExit
+    root.summaryToken = a.token
+    summaryProc.running = true
+    return true
+  }
+
+  function launchCheck() {
+    if (checkProc.running) return false
+    var a = ExeFallback.beginAttempt(root.exeIndex, root.checkToken)
+    root.checkLaunchIndex = a.launchIndex
+    root.checkSawExit = a.sawExit
+    root.checkToken = a.token
+    checkProc.running = true
+    return true
+  }
+
+  // Executable resolution has produced an answer: some candidate really ran.
+  function exeSettled() {
+    root.exeResolved = true
+    if (root.checkPending) root.startCheck()
+  }
+
+  function exeGaveUp() {
+    root.exeExhausted = true
+    root.exeResolved = true
+    if (root.checkPending) {
+      root.checkPending = false
+      root.checking = false
+      root.checkError = "omarchy-guard could not be found or run"
+    }
+  }
+
+  function handleSummaryStopped() {
+    // It really ran: onExited already dealt with whatever it returned. A
+    // non-zero exit is an answer, never a reason to try another executable.
+    if (root.summarySawExit) return
+
+    var d = ExeFallback.decideOnStopped(
+      root.summaryLaunchIndex, root.exeCandidates.length, false)
+    if (d.action === "retry" && root.advanceExe(root.summaryLaunchIndex)) {
+      var token = root.summaryToken
+      // Relaunch outside this signal handler: `running` is mid-transition.
+      // launchSummary bumps the token, so a callback queued by an attempt that
+      // has since been superseded sees a token mismatch and does nothing.
+      Qt.callLater(function() {
+        if (ExeFallback.deferredRetryIsStale(token, root.summaryToken, summaryProc.running))
+          return
+        root.launchSummary()
+      })
+      return
+    }
+    root.exeGaveUp()
+    if (!root.loaded) {
+      root.loadError = "omarchy-guard could not be found or run"
+      root.loaded = true
+    }
+  }
+
+  function handleCheckStopped() {
+    if (root.checkSawExit) return
+
+    var d = ExeFallback.decideOnStopped(
+      root.checkLaunchIndex, root.exeCandidates.length, false)
+    if (d.action === "retry" && root.advanceExe(root.checkLaunchIndex)) {
+      var token = root.checkToken
+      Qt.callLater(function() {
+        if (ExeFallback.deferredRetryIsStale(token, root.checkToken, checkProc.running))
+          return
+        root.launchCheck()
+      })
+      return
+    }
+    // Nothing left to try. The button must never be left saying "Checking…".
+    root.checking = false
+    root.checkError = "omarchy-guard could not be found or run"
+    root.exeGaveUp()
+  }
 
   function shortTime(iso) {
     if (!iso) return "never"
@@ -105,7 +249,18 @@ Panel {
       waitForEnd: true
       onStreamFinished: root.applySummary(text)
     }
+    // Only the stopped edge is handled. The attempt state was already set by
+    // launchSummary before `running = true`; doing it here instead would skip
+    // every FailedToStart attempt, since QProcess emits no running=true for one.
+    onRunningChanged: {
+      if (running) return
+      // Stopped. If `exited` never fired, this candidate could not be started
+      // at all — advance to the next one instead of reporting a guard failure.
+      root.handleSummaryStopped()
+    }
     onExited: function(code) {
+      root.summarySawExit = true
+      root.exeSettled()
       if (code !== 0 && !root.loaded) {
         root.loadError = "omarchy-guard could not be run"
         root.loaded = true
@@ -117,20 +272,46 @@ Panel {
   Process {
     id: checkProc
     command: [root.guardExe, "check", "--notify"]
+    onRunningChanged: {
+      if (running) return
+      root.handleCheckStopped()
+    }
     onExited: function(code) {
+      root.checkSawExit = true
       root.checking = false
-      summaryProc.running = true
+      root.checkError = code === 0 ? "" : "the check did not complete"
+      root.exeSettled()
+      root.refresh()
     }
   }
 
   function refresh() {
-    if (!summaryProc.running) summaryProc.running = true
+    root.launchSummary()                 // no-op while it is already running
   }
 
+  // Start the check only once the executable is settled. Launching while the
+  // summary is still walking the candidate list would run `check` against a
+  // candidate that list is in the middle of discarding.
   function runCheck() {
-    if (root.checking) return
+    if (root.checking || root.checkPending || checkProc.running) return
+    if (root.exeExhausted) {
+      root.checkError = "omarchy-guard could not be found or run"
+      return
+    }
+    if (!root.exeResolved) {
+      root.checkPending = true
+      root.refresh()                     // which is what settles it
+      return
+    }
+    root.startCheck()
+  }
+
+  function startCheck() {
+    if (checkProc.running) return
+    root.checkPending = false
     root.checking = true
-    checkProc.running = true
+    root.checkError = ""
+    root.launchCheck()
   }
 
   onOpenedChanged: if (opened) refresh()
@@ -155,6 +336,14 @@ Panel {
     contentWidth: card.fittedContentWidth(Style.space(430))
     contentHeight: card.fittedContentHeight(content.implicitHeight)
 
+  // Every Text below pins `textFormat: Text.PlainText`, without exception.
+  // Qt's default is AutoText, which sniffs the string and renders it as rich
+  // text when it looks like markup — so a plugin id, a ref, a drift reason, an
+  // `omarchy version` string or a plugins-directory name containing
+  // `<img src="http://…">` would become a live fetch from this panel. Most of
+  // those values come from a file the user can edit or a directory anyone can
+  // create. The rule is applied to the literal strings too: an exception is a
+  // thing to get wrong later, and a blanket rule is checkable by the tests.
   Column {
     id: content
     width: parent ? parent.width : Style.space(420)
@@ -167,6 +356,7 @@ Panel {
 
       Text {
         id: heroIcon
+        textFormat: Text.PlainText
         text: root.driftCount > 0 ? "󱅧" : "󰒃"
         color: root.driftCount > 0 ? root.urgent : root.fg
         font.family: root.fontFamily
@@ -184,6 +374,7 @@ Panel {
         spacing: Style.space(2)
 
         Text {
+          textFormat: Text.PlainText
           text: "Extension Guard"
           color: root.fg
           font.family: root.fontFamily
@@ -192,6 +383,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           text: {
             if (!root.loaded) return "Loading…"
             if (root.loadError) return root.loadError
@@ -215,6 +407,7 @@ Panel {
     // ---- guard-managed plugins ----------------------------------------------
     Text {
       visible: root.managed.length > 0
+      textFormat: Text.PlainText
       text: "MANAGED BY GUARD"
       color: root.dim
       font.family: root.fontFamily
@@ -246,6 +439,7 @@ Panel {
 
               Text {
                 id: nameText
+                textFormat: Text.PlainText
                 text: modelData.id
                 color: root.fg
                 font.family: root.fontFamily
@@ -260,6 +454,7 @@ Panel {
 
               Text {
                 id: badge
+                textFormat: Text.PlainText
                 text: root.stateLabel(modelData.state)
                 color: root.stateColor(modelData.state)
                 font.family: root.fontFamily
@@ -271,6 +466,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               text: {
                 var s = "pinned " + modelData.pinned + " · " + modelData.ref
                 if (modelData.candidate) s += "  →  " + modelData.candidate
@@ -288,6 +484,7 @@ Panel {
             // identical from the bar.
             Text {
               visible: !modelData.installed || !modelData.enabled
+              textFormat: Text.PlainText
               text: !modelData.installed
                 ? "Files are missing from the plugins directory."
                 : "Installed but not enabled — it is not running. Enable with:  "
@@ -301,6 +498,7 @@ Panel {
 
             Text {
               visible: modelData.state === "update" || modelData.state === "reviewed"
+              textFormat: Text.PlainText
               text: "omarchy-guard review " + modelData.id
               color: root.alpha(Color.accent, 0.9)
               font.family: root.fontFamily
@@ -311,8 +509,6 @@ Panel {
 
             Text {
               visible: modelData.state === "drift"
-              // PlainText: drift_reason is registry data rather than a literal
-              // authored here, and Text auto-detects rich text by default.
               textFormat: Text.PlainText
               text: root.driftMessage(modelData)
                 + (modelData.rollback_available
@@ -341,6 +537,7 @@ Panel {
       spacing: Style.space(6)
 
       Text {
+        textFormat: Text.PlainText
         text: "NOT MANAGED BY GUARD"
         color: root.urgent
         font.family: root.fontFamily
@@ -350,6 +547,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         text: "These can be updated without review."
         color: root.dim
         font.family: root.fontFamily
@@ -365,6 +563,11 @@ Panel {
           required property var modelData
           text: "• " + (modelData.id || modelData)
             + (modelData.enabled === false ? "  (not enabled)" : "")
+          // These are directory names read straight out of the plugins folder,
+          // i.e. attacker-chosen strings. AutoText would sniff them as rich text
+          // and render embedded markup — an <img src=...> in a directory name
+          // would become a live fetch from this panel. Pin the format instead.
+          textFormat: Text.PlainText
           color: root.fg
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -390,6 +593,7 @@ Panel {
         spacing: Style.space(2)
 
         Text {
+          textFormat: Text.PlainText
           text: "Omarchy " + (root.omarchyVersion || "—")
           color: root.fg
           font.family: root.fontFamily
@@ -398,9 +602,24 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           text: "Last check " + root.shortTime(root.lastCheck)
             + (root.timerActive ? " · daily timer on" : " · TIMER OFF")
           color: root.timerActive ? root.dim : root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          width: parent.width
+          elide: Text.ElideRight
+        }
+
+        // A check that could not be started reports here. Without this the
+        // only symptom was a button that stopped saying "Checking…" and
+        // nothing else ever happening.
+        Text {
+          visible: root.checkError.length > 0
+          textFormat: Text.PlainText
+          text: root.checkError
+          color: root.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           width: parent.width
@@ -422,7 +641,8 @@ Panel {
         Text {
           id: checkLabel
           anchors.centerIn: parent
-          text: root.checking ? "Checking…" : "Check now"
+          textFormat: Text.PlainText
+          text: (root.checking || root.checkPending) ? "Checking…" : "Check now"
           color: root.fg
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
