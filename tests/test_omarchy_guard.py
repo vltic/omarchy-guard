@@ -268,8 +268,8 @@ class TestUnsafeAgentGate(GuardTestCase):
         return ok, used, report
 
     def test_unsafe_set_is_derived_from_profiles(self):
-        self.assertEqual(sorted(og.UNSAFE_AGENTS),
-                         ["codex", "crush", "gemini", "grok", "opencode"])
+        """Every supported agent is gated now: none confirms read_confined."""
+        self.assertEqual(sorted(og.UNSAFE_AGENTS), sorted(og.AGENT_PROFILES))
         for name in og.UNSAFE_AGENTS:
             self.assertTrue(og.missing_host_guarantees(name),
                             f"{name} is gated, so something must be missing")
@@ -279,7 +279,8 @@ class TestUnsafeAgentGate(GuardTestCase):
         ok, used, report = self.audit()
         self.assertFalse(ok)
         self.assertIsNone(used)
-        self.assertIn("opencode is installed", report)
+        self.assertIn("`opencode`", report, "the installed agent must be named")
+        self.assertIn("--allow-unsafe-agent", report)
 
     def test_override_alone_does_not_enable_auto_selection(self):
         """--allow-unsafe-agent without --agent must still refuse."""
@@ -287,7 +288,7 @@ class TestUnsafeAgentGate(GuardTestCase):
         ok, used, report = self.audit(allow=True)
         self.assertFalse(ok)
         self.assertIsNone(used, "override must not auto-select an unsafe agent")
-        self.assertIn("name it with `--agent`", report)
+        self.assertIn("name it with `--agent <name>`", report)
 
     def test_override_env_alone_does_not_enable_auto_selection(self):
         """Same for the exported form, which would otherwise be a standing default."""
@@ -309,21 +310,117 @@ class TestUnsafeAgentGate(GuardTestCase):
         with self.assertRaises(SubprocessLaunched):
             self.audit(agent="opencode", allow=True)
 
-    def test_named_unsafe_agent_passes_gate_with_env_override(self):
+    def test_named_unsafe_agent_is_refused_with_only_the_env_override(self):
+        """The override variable no longer grants; the flag is the only acceptance.
+
+        This asserted the opposite until the variable was retired. Exported in a
+        shell profile it turned a per-run acceptance into a standing one, which
+        is not an acceptance at all — nobody is present to make it.
+        """
         self.installed("crush")
         os.environ["OMARCHY_GUARD_ALLOW_UNSAFE_AGENT"] = "1"
         self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_ALLOW_UNSAFE_AGENT", None))
-        with self.assertRaises(SubprocessLaunched):
-            self.audit(agent="crush")
+        ok, used, report = self.audit(agent="crush")
+        self.assertFalse(ok)
+        self.assertEqual(used, "crush", "the named agent is still reported back")
+        self.assertIn("--allow-unsafe-agent", report)
 
-    def test_confinable_agents_still_auto_select(self):
+    def test_the_env_var_pair_does_not_launch_anything(self):
+        """The reported bypass: both variables exported, no argv flags at all.
+
+        $OMARCHY_GUARD_AGENT named the agent and $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT
+        accepted it, so a bare `review <id>` launched an unconfined agent against
+        untrusted repository content with $HOME and credentials intact — the exact
+        condition the gate was added to remove, restored through configuration.
+        `subprocess.run` raises here, so a launch cannot pass silently.
+        """
+        for name in ("claude", "copilot", "crush"):
+            with self.subTest(agent=name):
+                self.installed(name)
+                os.environ["OMARCHY_GUARD_AGENT"] = name
+                os.environ["OMARCHY_GUARD_ALLOW_UNSAFE_AGENT"] = "1"
+                self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_AGENT", None))
+                self.addCleanup(
+                    lambda: os.environ.pop("OMARCHY_GUARD_ALLOW_UNSAFE_AGENT", None))
+                ok, used, report = self.audit()
+                self.assertFalse(ok, f"{name} ran with no argv flag")
+                self.assertEqual(used, name)
+                self.assertIn("--allow-unsafe-agent", report)
+
+    def test_agent_env_var_alone_selects_but_never_accepts(self):
+        """Selection is a preference; acceptance is the security act."""
+        self.installed("claude")
+        os.environ["OMARCHY_GUARD_AGENT"] = "claude"
+        self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_AGENT", None))
+        ok, used, report = self.audit()
+        self.assertFalse(ok)
+        self.assertEqual(used, "claude")
+        self.assertIn("selects but never accepts", report)
+
+    def test_agent_env_var_plus_argv_acceptance_runs(self):
+        """The variable still supplies *which* agent; the flag supplies consent."""
+        self.installed("claude")
+        os.environ["OMARCHY_GUARD_AGENT"] = "claude"
+        self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_AGENT", None))
+        with self.assertRaises(SubprocessLaunched):
+            self.audit(allow=True)
+
+    def test_refusal_names_the_flag_as_what_is_missing(self):
+        """The message has to be actionable, not merely negative."""
+        self.installed("claude")
+        os.environ["OMARCHY_GUARD_AGENT"] = "claude"
+        os.environ["OMARCHY_GUARD_ALLOW_UNSAFE_AGENT"] = "1"
+        self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_AGENT", None))
+        self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_ALLOW_UNSAFE_AGENT", None))
+        _ok, _used, report = self.audit()
+        self.assertIn("`--allow-unsafe-agent` on this command line", report)
+        self.assertIn("no environment variable grants it", report)
+
+    def test_the_retired_variable_explains_itself_rather_than_going_quiet(self):
+        """It shipped documented as equivalent to the flag.
+
+        Someone has it in a shell profile and believes it is their acceptance.
+        Refusing without mentioning it would leave them with no way to work out
+        why their configuration stopped doing anything.
+        """
+        self.installed("claude")
+        os.environ["OMARCHY_GUARD_ALLOW_UNSAFE_AGENT"] = "1"
+        self.addCleanup(lambda: os.environ.pop("OMARCHY_GUARD_ALLOW_UNSAFE_AGENT", None))
+        _ok, _used, named = self.audit(agent="claude")
+        self.assertIn("OMARCHY_GUARD_ALLOW_UNSAFE_AGENT", named)
+        self.assertIn("no longer grants anything", named)
+        # ...and on the no-agent path too, which is where an operator who set
+        # only this variable actually lands.
+        _ok, _used, bare = self.audit()
+        self.assertIn("no longer grants anything", bare)
+
+    def test_the_retired_variable_is_silent_when_unset(self):
+        """No note about a variable nobody set."""
+        self.installed("claude")
+        _ok, _used, report = self.audit(agent="claude")
+        self.assertNotIn("OMARCHY_GUARD_ALLOW_UNSAFE_AGENT", report)
+
+    def test_no_agent_auto_selects_any_more(self):
+        """The regression test for the read-confinement finding.
+
+        claude and copilot used to be picked with no opt-in at all, which put an
+        agent that can read this machine's files in front of untrusted repository
+        content. Neither confirms read_confined, so neither is selected now.
+        """
         for name in ("claude", "copilot"):
             with self.subTest(agent=name):
                 self.installed(name, "opencode")
-                with self.assertRaises(SubprocessLaunched):
-                    self.audit()
+                ok, used, report = self.audit()
+                self.assertFalse(ok, f"{name} must not run without an opt-in")
+                self.assertIsNone(used)
+                self.assertIn("--allow-unsafe-agent", report)
 
-    def test_preference_order_prefers_claude(self):
+    def test_preference_order_prefers_claude_when_named(self):
+        """Preference order no longer selects; it still orders what is offered.
+
+        The agent actually launched is the one named, and naming plus the
+        override is the only way anything launches at all.
+        """
         self.installed("claude", "grok", "opencode")
         captured = {}
 
@@ -334,15 +431,22 @@ class TestUnsafeAgentGate(GuardTestCase):
         og.subprocess.run = capture
         self.addCleanup(lambda: setattr(og.subprocess, "run", _deny_subprocess))
         with self.assertRaises(SubprocessLaunched):
-            self.audit()
+            self.audit(agent="claude", allow=True)
         self.assertEqual(captured["argv"][0], "claude")
+        self.assertEqual(og.AGENT_PREFERENCE_ORDER[0], "claude",
+                         "claude stays the most-hardened profile, and is listed first")
 
     def test_nothing_installed_message_omits_unsafe_note(self):
         self.installed()
         ok, used, report = self.audit()
         self.assertFalse(ok)
         self.assertIsNone(used)
-        self.assertNotIn("is installed but cannot", report)
+        # Was assertNotIn("is installed but cannot", ...), a string that exists
+        # nowhere in the source, so the assertion could never fail. The real
+        # sentence is the one below.
+        self.assertNotIn("is installed but does not have confirmed host-safety "
+                         "guarantees", report)
+        self.assertIn("No supported agent is installed", report)
 
     def test_unknown_agent_named(self):
         self.installed("claude")
@@ -905,7 +1009,7 @@ class TestCodexFailsClosed(GuardTestCase):
         ok, used, report = self.audit()
         self.assertFalse(ok)
         self.assertIsNone(used, "codex must not be picked automatically")
-        self.assertIn("codex is installed", report)
+        self.assertIn("`codex`", report, "the installed agent must be named")
 
     def test_codex_named_alone_is_refused(self):
         """ok=False is the refusal; the name comes back only to say what was refused
@@ -926,9 +1030,17 @@ class TestCodexFailsClosed(GuardTestCase):
             self.assertNotIn(overstatement, report)
 
     def test_unavailable_message_wording_does_not_overstate_the_gap(self):
+        """Same intent as before, against the reworded message.
+
+        The old wording ("<agent> ... does not have confirmed host-safety
+        guarantees") was per-agent; the message is now about the whole set, so
+        the phrasing moved. What must not move is the modality: unconfirmed, so
+        triage *may* expose the host — not a demonstrated exposure.
+        """
         self.installed("codex")
         _ok, _used, report = self.audit()
-        self.assertIn("does not have confirmed host-safety guarantees", report)
+        self.assertIn("no supported AI CLI confirms", report)
+        self.assertIn("may let the reviewed repository reach this machine", report)
         for overstatement in ("cannot be confined", "would let"):
             self.assertNotIn(overstatement, report)
 
@@ -960,19 +1072,14 @@ class TestCodexFailsClosed(GuardTestCase):
         self.assertIn("codex", og.AGENT_PREFERENCE_ORDER)
         self.assertTrue(callable(og.AGENT_PROFILES["codex"]["build_argv"]))
 
-    def test_claude_still_auto_selects_over_codex(self):
+    def test_claude_does_not_auto_select_over_codex_either(self):
+        """claude used to win this race. Now nobody enters it without an opt-in."""
         self.installed("claude", "codex")
-        captured = {}
-
-        def capture(*args, **kwargs):
-            captured["argv"] = args[0] if args else kwargs.get("args")
-            raise SubprocessLaunched("stop here")
-
-        og.subprocess.run = capture
-        self.addCleanup(lambda: setattr(og.subprocess, "run", _deny_subprocess))
-        with self.assertRaises(SubprocessLaunched):
-            self.audit()
-        self.assertEqual(captured["argv"][0], "claude")
+        ok, used, report = self.audit()
+        self.assertFalse(ok)
+        self.assertIsNone(used)
+        for name in ("`claude`", "`codex`"):
+            self.assertIn(name, report)
 
 
 class TestInstallTimerFailsLoudly(GuardTestCase):
@@ -3985,9 +4092,11 @@ class TestHostSafetyEligibility(GuardTestCase):
 
     Gating on read_only_enforced alone let gemini (no confirmed network block)
     and grok (no isolated cwd, no ambient-config block) be chosen silently.
+    Gating on writes alone then let claude and copilot be chosen silently while
+    their *reads* were unbounded, which is what read_confined closes.
     """
 
-    REQUIRED = ("isolated_cwd", "read_only_enforced",
+    REQUIRED = ("isolated_cwd", "read_only_enforced", "read_confined",
                 "ambient_config_blocked", "network_blocked")
 
     def setUp(self):
@@ -4004,22 +4113,54 @@ class TestHostSafetyEligibility(GuardTestCase):
             self.tree, "demo", SHA_B, None, None, agent=agent, allow_unsafe=allow)
         return ok, used, report
 
-    def test_required_guarantees_are_exactly_these_four(self):
+    def test_required_guarantees_are_exactly_these_five(self):
         self.assertEqual(tuple(og.HOST_SAFETY_GUARANTEES), self.REQUIRED)
 
+    def test_read_confinement_is_a_required_guarantee(self):
+        """The fix for the disclosure finding: reads are gated, not just writes."""
+        self.assertIn("read_confined", og.HOST_SAFETY_GUARANTEES)
+        self.assertIn("read_only_enforced", og.HOST_SAFETY_GUARANTEES)
+        self.assertNotEqual("read_confined", "read_only_enforced")
+
+    def test_no_agent_confirms_read_confinement(self):
+        """Nobody can fence an agent's reads to the candidate copy today.
+
+        This is a claim about the CLIs, not about this tool: --add-dir and its
+        equivalents widen the readable set rather than bounding it. If an agent
+        ever earns it, this test is the one to delete — deliberately.
+        """
+        for name in og.AGENT_PROFILES:
+            with self.subTest(agent=name):
+                self.assertFalse(
+                    og.AGENT_PROFILES[name]["hardening"]["read_confined"],
+                    f"{name} claims read confinement; it has to be enforced, "
+                    "not asserted")
+        self.assertEqual(og.universal_host_gaps(), ["read_confined"])
+
+    def test_every_agent_is_gated_and_nothing_is_eligible(self):
+        self.assertEqual(sorted(og.UNSAFE_AGENTS), sorted(og.AGENT_PROFILES))
+        eligible = [n for n in og.AGENT_PREFERENCE_ORDER if n not in og.UNSAFE_AGENTS]
+        self.assertEqual(eligible, [], "no agent may be auto-selected")
+
     def test_structured_output_is_not_an_eligibility_gate(self):
-        """It is a report-correctness caveat, not a path to the host."""
+        """It is a report-correctness caveat, not a path to the host.
+
+        Proved without leaning on copilot being eligible (nothing is, now):
+        copilot lacks structured_output, and structured_output is still not one
+        of the reasons it is gated. Were it an eligibility gate it would appear
+        in copilot's missing-guarantee list.
+        """
         self.assertNotIn("structured_output", og.HOST_SAFETY_GUARANTEES)
         self.assertFalse(
             og.AGENT_PROFILES["copilot"]["hardening"]["structured_output"])
-        self.assertNotIn("copilot", og.UNSAFE_AGENTS,
-                         "copilot must stay eligible despite lacking it")
+        self.assertNotIn("structured_output", og.missing_host_guarantees("copilot"),
+                         "structured_output must never be a reason an agent is gated")
+        self.assertEqual(og.missing_host_guarantees("copilot"), ["read_confined"],
+                         "copilot is gated on read confinement alone")
 
-    def test_eligible_set_is_exactly_claude_and_copilot(self):
-        eligible = [n for n in og.AGENT_PREFERENCE_ORDER if n not in og.UNSAFE_AGENTS]
-        self.assertEqual(eligible, ["claude", "copilot"])
-
-    def test_every_eligible_agent_confirms_all_four(self):
+    def test_every_eligible_agent_confirms_every_guarantee(self):
+        """Vacuous today, and deliberately kept: it is the invariant that has to
+        survive an agent becoming eligible again."""
         for name in og.AGENT_PREFERENCE_ORDER:
             if name in og.UNSAFE_AGENTS:
                 continue
@@ -4029,10 +4170,12 @@ class TestHostSafetyEligibility(GuardTestCase):
                                     f"{name} is auto-selectable without {g}")
 
     def test_missing_guarantees_are_reported_per_agent(self):
-        self.assertEqual(og.missing_host_guarantees("gemini"), ["network_blocked"])
+        self.assertEqual(og.missing_host_guarantees("gemini"),
+                         ["read_confined", "network_blocked"])
         self.assertEqual(og.missing_host_guarantees("grok"),
-                         ["isolated_cwd", "ambient_config_blocked"])
-        self.assertEqual(og.missing_host_guarantees("claude"), [])
+                         ["isolated_cwd", "read_confined", "ambient_config_blocked"])
+        self.assertEqual(og.missing_host_guarantees("claude"), ["read_confined"])
+        self.assertEqual(og.missing_host_guarantees("copilot"), ["read_confined"])
 
     def test_gemini_and_grok_are_now_gated(self):
         for name in ("gemini", "grok"):
@@ -4044,7 +4187,7 @@ class TestHostSafetyEligibility(GuardTestCase):
         ok, used, report = self.audit()
         self.assertFalse(ok)
         self.assertIsNone(used)
-        self.assertIn("gemini is installed", report)
+        self.assertIn("`gemini`", report, "the installed agent must be named")
 
     def test_grok_is_not_auto_selected(self):
         self.installed("grok")
@@ -4093,19 +4236,305 @@ class TestHostSafetyEligibility(GuardTestCase):
         self.assertFalse(ok)
         self.assertIsNone(used)
 
-    def test_eligible_agent_still_auto_selects_over_gated_ones(self):
+    def test_no_agent_wins_automatic_selection_any_more(self):
+        """copilot used to be picked here, ahead of the gated agents. It is now
+        gated itself, so the whole race is gone and nothing launches."""
         self.installed("copilot", "gemini", "grok")
-        captured = {}
+        ok, used, report = self.audit()
+        self.assertFalse(ok)
+        self.assertIsNone(used)
+        for name in ("`copilot`", "`gemini`", "`grok`"):
+            self.assertIn(name, report)
 
-        def capture(*args, **kwargs):
-            captured["argv"] = args[0] if args else kwargs.get("args")
-            raise SubprocessLaunched("stop")
 
-        og.subprocess.run = capture
+class TestReadConfinementIsOptIn(GuardTestCase):
+    """Regression suite for the read-confinement disclosure finding.
+
+    Reported against 547e82c: `review` auto-selected claude or copilot for
+    untrusted repository content while granting Read/Grep/Glob, keeping $HOME,
+    and layering in that agent's provider credentials — with no enforced
+    boundary confining reads to the candidate copy. Repository prompt injection
+    could therefore ask for `~/.ssh/id_ed25519` by absolute path and have the
+    contents written into the triage report.
+
+    The fix is not a sandbox and not a blocklist. It is honesty about the
+    guarantee: read_confined is False everywhere, so no agent is auto-selected
+    and triage requires `--agent <name>` *and* `--allow-unsafe-agent` together.
+    These tests hold that shut.
+    """
+
+    AGENTS = ("claude", "copilot")
+
+    def setUp(self):
+        super().setUp()
+        self.tree = self.tmp / "tree"
+        self.tree.mkdir()
+        (self.tree / "f.txt").write_text("hi")
+
+    def installed(self, *names):
+        og.shutil.which = lambda b: ("/usr/bin/" + b) if b in names else None
+
+    def audit(self, agent=None, allow=False):
+        report, ok, _q, used = og.run_ai_audit(
+            self.tree, "demo", SHA_B, None, None, agent=agent, allow_unsafe=allow)
+        return ok, used, report
+
+    def run_to_completion(self, agent, payload):
+        """Let selection succeed and hand back a parseable report."""
+        def fake_run(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=args[0] if args else kwargs.get("args"),
+                returncode=0, stdout=payload, stderr="")
+
+        og.subprocess.run = fake_run
         self.addCleanup(lambda: setattr(og.subprocess, "run", _deny_subprocess))
-        with self.assertRaises(SubprocessLaunched):
-            self.audit()
-        self.assertEqual(captured["argv"][0], "copilot")
+        self.installed(agent)
+        return og.run_ai_audit(self.tree, "demo", SHA_B, None, None,
+                               agent=agent, allow_unsafe=True)
+
+    # ---- the finding itself -------------------------------------------------
+
+    def test_the_reported_agents_are_no_longer_auto_selected(self):
+        """The exact reported condition: installed, nothing named, no override."""
+        for agent in self.AGENTS:
+            with self.subTest(agent=agent):
+                self.installed(agent)
+                ok, used, report = self.audit()
+                self.assertFalse(ok, f"{agent} ran with no opt-in at all")
+                self.assertIsNone(used, f"{agent} was selected for the user")
+                self.assertIn("--agent", report, "the message must name --agent")
+                self.assertIn("--allow-unsafe-agent", report)
+                self.assertIn(f"`{agent}`", report,
+                              "say which installed agent could be used")
+
+    def test_both_reported_agents_are_gated_on_read_confinement_alone(self):
+        for agent in self.AGENTS:
+            with self.subTest(agent=agent):
+                self.assertIn(agent, og.UNSAFE_AGENTS)
+                self.assertEqual(og.missing_host_guarantees(agent), ["read_confined"],
+                                 "these two are hardened on every other axis")
+
+    def test_naming_the_agent_alone_is_still_refused(self):
+        for agent in self.AGENTS:
+            with self.subTest(agent=agent):
+                self.installed(agent)
+                ok, used, report = self.audit(agent=agent)
+                self.assertFalse(ok)
+                self.assertEqual(used, agent, "the refusal says what was refused")
+                self.assertIn("read_confined", report)
+                self.assertIn("--allow-unsafe-agent", report)
+
+    def test_naming_the_agent_with_the_override_still_runs(self):
+        """Failing closed is a gate, not a removal: the opt-in has to work."""
+        for agent in self.AGENTS:
+            with self.subTest(agent=agent):
+                self.installed(agent)
+                with self.assertRaises(SubprocessLaunched):
+                    self.audit(agent=agent, allow=True)
+
+    def test_the_profiles_record_why_confinement_is_unconfirmed(self):
+        """The note is the evidence for the False; without it the flag is a
+        bare assertion the next maintainer will be tempted to flip."""
+        for agent in self.AGENTS:
+            with self.subTest(agent=agent):
+                notes = og.AGENT_PROFILES[agent]["notes"]
+                self.assertIsNotNone(notes, f"{agent} must explain its gap")
+                self.assertIn("widens", notes,
+                              "--add-dir widens access rather than fencing it")
+                self.assertIn("--allow-unsafe-agent", notes)
+
+    def test_the_grant_flag_is_still_only_a_grant(self):
+        """Guards the code the finding was about: --add-dir names the copy, and
+        the read tools are handed over unprompted. Recorded here so that if the
+        argv ever does gain a real confinement flag, this test fails and someone
+        revisits read_confined instead of leaving it False forever."""
+        sandbox = self.tmp / "sbx"
+        sandbox.mkdir()
+        copy = self.tmp / "candidate"
+        copy.mkdir()
+        argv = og._claude_argv("p", sandbox, copy, sandbox)
+        self.assertIn("--add-dir", argv)
+        self.assertIn(str(copy), argv)
+        self.assertIn("Read", argv)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+
+    # ---- what the human sees when triage does run ---------------------------
+
+    def test_the_gap_label_exists_and_names_the_real_risk(self):
+        label = og._HARDENING_GAP_LABELS["read_confined"]
+        for claim in ("candidate copy", "absolute path"):
+            self.assertIn(claim, label)
+
+    def test_a_run_under_the_override_is_capped_with_the_read_gap(self):
+        report, ok, _q, used = self.run_to_completion(
+            "claude", json.dumps({"result": "FINDINGS: none"}))
+        self.assertTrue(ok, "the opt-in path must still produce a review")
+        self.assertEqual(used, "claude")
+        self.assertIn(og._HARDENING_GAP_LABELS["read_confined"], report)
+        self.assertIn("FINDINGS: none", report)
+
+    def test_the_caveat_no_longer_measures_claude_against_itself(self):
+        """claude is gated now, so "does not match the primary claude
+        integration" would be a sentence about claude, comparing it to claude."""
+        report, _ok, _q, _used = self.run_to_completion(
+            "claude", json.dumps({"result": "ok"}))
+        self.assertNotIn("primary `claude` integration", report)
+        self.assertIn("does not confirm every hardening guarantee", report)
+
+    # ---- message hygiene ----------------------------------------------------
+
+    def test_no_message_prints_an_empty_list_or_parenthetical(self):
+        """The eligible list is empty now. Every message that used to
+        interpolate it has to have stopped."""
+        cases = [
+            (("claude",), None, False),
+            (("claude", "copilot", "codex"), None, False),
+            ((), None, False),
+            (("claude",), "claude", False),
+            (("codex",), "codex", False),
+            (("opencode",), "opencode", False),
+        ]
+        for names, agent, allow in cases:
+            with self.subTest(installed=names, agent=agent):
+                self.installed(*names)
+                _ok, _used, report = self.audit(agent=agent, allow=allow)
+                self.assertNotIn("()", report, "empty parenthetical")
+                self.assertNotIn(": .", report, "dangling list")
+                self.assertNotIn(":._", report, "dangling list at end of message")
+                self.assertNotIn("  ", report, "gap left by an empty interpolation")
+                self.assertNotIn("confirmed: ", report,
+                                 "the old 'choose a confirmed agent' offer is empty now")
+
+    def test_help_text_prints_no_empty_list_or_parenthetical_either(self):
+        """Sibling of the report-string check above, which covers only reports.
+
+        --allow-unsafe-agent interpolates a derived set. Empty, it rendered
+        "guarantees (); triage may then ..." — the same dangling parenthetical
+        the refusal messages were reworked to avoid, in the one surface nothing
+        was checking.
+        """
+        real = og.UNSAFE_AGENTS
+        self.addCleanup(lambda: setattr(og, "UNSAFE_AGENTS", real))
+        for gated in (real, frozenset(), frozenset({"crush"})):
+            with self.subTest(gated=sorted(gated)):
+                og.UNSAFE_AGENTS = gated
+                for text in (og.agent_flag_help(), og.allow_unsafe_flag_help()):
+                    self.assertNotIn("()", text, "empty parenthetical")
+                    self.assertNotIn("( ", text)
+                    self.assertNotIn("  ", text, "gap left by an empty interpolation")
+                    self.assertNotIn(": .", text, "dangling list")
+
+    def test_the_allow_unsafe_help_is_coherent_with_nothing_gated(self):
+        """The branch that fires the day an agent earns every guarantee.
+
+        It used to reuse the gated branch's trailing clause with only the leading
+        semicolon sliced off, so the help said the flag "permits nothing" and
+        then described what it permits — ungrammatical and self-contradictory, in
+        the surface a user reads at exactly the moment it starts mattering.
+        """
+        real = og.UNSAFE_AGENTS
+        self.addCleanup(lambda: setattr(og, "UNSAFE_AGENTS", real))
+        og.UNSAFE_AGENTS = frozenset()
+        text = og.allow_unsafe_flag_help()
+
+        self.assertIn("no agent for this flag to permit", text)
+        self.assertIn("passing it has no effect", text)
+        # None of the gated branch's premises may leak in: with nothing gated the
+        # flag unlocks no agent, is not required with --agent, and triage runs
+        # without it. Each of these sentences would be false here.
+        self.assertNotIn("triage may then let", text)
+        self.assertNotIn("Required together with --agent", text)
+        self.assertNotIn("no environment variable grants it", text)
+        # Grammatical shape: one clause per sentence, no orphaned fragment left
+        # by slicing a string built for the other branch.
+        self.assertNotIn("permits nothing triage", text)
+        self.assertNotIn(";", text, "a spliced-in clause from the gated branch")
+        self.assertTrue(text[0].islower(), "argparse help starts lower-case")
+        self.assertNotIn("  ", text)
+
+    def test_the_agent_help_derives_its_claim_instead_of_asserting_it(self):
+        """It said "no agent is chosen automatically" as static prose.
+
+        That is a fact about the profiles, and every runtime message reads it
+        from them. Hardcoded here, it would become a lie the day one agent earns
+        the missing guarantee — in the surface a new user reads first.
+        """
+        self.assertIn("No agent is chosen automatically", og.agent_flag_help())
+        self.assertIn("`read_confined`", og.agent_flag_help())
+
+        real_profiles = dict(og.AGENT_PROFILES)
+        real_unsafe = og.UNSAFE_AGENTS
+        self.addCleanup(lambda: (setattr(og, "AGENT_PROFILES", real_profiles),
+                                 setattr(og, "UNSAFE_AGENTS", real_unsafe)))
+        confined = dict(real_profiles["claude"])
+        confined["hardening"] = dict(confined["hardening"], read_confined=True)
+        og.AGENT_PROFILES = dict(real_profiles, claude=confined)
+        og.UNSAFE_AGENTS = frozenset(
+            n for n in og.AGENT_PROFILES if og.missing_host_guarantees(n))
+
+        text = og.agent_flag_help()
+        self.assertNotIn("No agent is chosen automatically", text,
+                         "the claim must retract itself once it stops being true")
+        self.assertIn("claude", text)
+        self.assertIn("is chosen automatically", text)
+
+    def test_the_all_guarantees_confirmed_branch_still_renders(self):
+        """The "eligible but none installed" message is unreachable today.
+
+        It is kept deliberately, for the day an agent confirms all five. Kept
+        code nobody executes rots, and this is a message a human would read at
+        exactly the wrong moment, so drive it: give claude read_confined, install
+        nothing, and require the advice to be "install one of these" rather than
+        today's "nothing is auto-selectable".
+        """
+        real_profiles = dict(og.AGENT_PROFILES)
+        real_unsafe = og.UNSAFE_AGENTS
+        self.addCleanup(lambda: (setattr(og, "AGENT_PROFILES", real_profiles),
+                                 setattr(og, "UNSAFE_AGENTS", real_unsafe)))
+        confined = dict(real_profiles["claude"])
+        confined["hardening"] = dict(confined["hardening"], read_confined=True)
+        og.AGENT_PROFILES = dict(real_profiles, claude=confined)
+        og.UNSAFE_AGENTS = frozenset(
+            n for n in og.AGENT_PROFILES if og.missing_host_guarantees(n))
+        self.assertNotIn("claude", og.UNSAFE_AGENTS, "claude is eligible in this world")
+
+        self.installed()          # eligible, but nothing on disk
+        _ok, used, report = self.audit()
+        self.assertIsNone(used)
+        self.assertIn("none of the AI CLIs with confirmed host-safety guarantees",
+                      report)
+        self.assertIn("claude", report)
+        self.assertNotIn("()", report, "empty parenthetical")
+        self.assertNotIn("  ", report)
+
+        # And with a gated agent installed, that gets the footnote rather than
+        # being silently ignored.
+        self.installed("crush")
+        _ok, _used, report = self.audit()
+        self.assertIn("crush is installed but does not have confirmed "
+                      "host-safety guarantees", report)
+
+    def test_the_no_agent_message_explains_the_cause_not_a_missing_install(self):
+        """With claude installed, "none are installed" would be simply false."""
+        self.installed("claude")
+        _ok, _used, report = self.audit()
+        self.assertNotIn("are installed", report)
+        self.assertIn("Installed here: `claude`", report)
+        self.assertIn("no supported AI CLI confirms `read_confined`", report)
+
+    def test_the_no_agent_message_says_the_rest_of_review_still_worked(self):
+        """Triage is advisory; a reader must not read this as a failed review."""
+        self.installed("claude")
+        _ok, _used, report = self.audit()
+        self.assertIn("The diff and the integrity checks above are unaffected",
+                      report)
+
+    def test_nothing_installed_says_so_without_blaming_the_opt_in(self):
+        self.installed()
+        _ok, used, report = self.audit()
+        self.assertIsNone(used)
+        self.assertIn("No supported agent is installed either", report)
+        self.assertIn("Install", report)
 
 
 class TestEveryDynamicTextSinkIsInert(GuardTestCase):
@@ -4446,6 +4875,167 @@ class TestCandidateStateIsExplicit(GuardTestCase):
         self.assertIn("malformed", entry["drift_reason"])
 
     # ---- cmd_review and cmd_adopt -------------------------------------------
+
+    def installed(self, *names):
+        """Which AI CLIs this test pretends to have. Default: none."""
+        og.shutil.which = lambda b: ("/usr/bin/" + b) if b in names else None
+
+    def stub_fetch_and_diff(self, diff_text="diff --git a/f b/f\n+one\n"):
+        """Let cmd_review run end to end without git.
+
+        fetch_commit must actually create the tree: find_symlinks walks it.
+        """
+        real_fetch, real_diff = og.fetch_commit, og.build_diff
+
+        def fake_fetch(url, sha, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            (Path(dest) / "f").write_text("one\n")
+
+        og.fetch_commit = fake_fetch
+        og.build_diff = lambda url, old, new, tmp: diff_text
+        self.addCleanup(lambda: (setattr(og, "fetch_commit", real_fetch),
+                                 setattr(og, "build_diff", real_diff)))
+
+    def review_with(self, agent=None, allow=False):
+        return self.capture(og.cmd_review, types.SimpleNamespace(
+            id="demo", notify=False, agent=agent, allow_unsafe_agent=allow))
+
+    def test_review_without_an_agent_marks_the_candidate_reviewed(self):
+        """`reviewed` records what review did, not whether an AI happened to run.
+
+        It was bool(ai_ok). Once triage became opt-in that was False on every
+        default run, so `adopt` demanded --force-unreviewed on the ordinary
+        path — making the escape hatch routine, which is the one thing it must
+        never be.
+        """
+        self.write({"commit": self.SHA})
+        self.stub_fetch_and_diff()
+        self.installed()
+        rc, out, _err = self.review_with()
+        self.assertEqual(rc, 0)
+        candidate = self.entry()["candidate"]
+        self.assertIs(candidate["reviewed"], True)
+        self.assertIs(candidate["ai_ok"], False, "no AI ran, and that is recorded")
+        self.assertTrue(Path(candidate["report"]).is_file(), "the report was written")
+        self.assertTrue(Path(candidate["diff"]).is_file(), "the full diff was written")
+        self.assertIn("AI triage did not run", out)
+
+    def test_adopt_after_a_no_agent_review_needs_no_force_flag(self):
+        """The documented quickstart: plain `review`, then plain `adopt`."""
+        self.write({"commit": self.SHA})
+        self.stub_fetch_and_diff()
+        self.installed()
+        self.review_with()
+        installed = self.stub_install()
+        rc, out, _err = self.adopt()
+        self.assertEqual(rc, 0)
+        self.assertEqual(installed, [self.SHA], "adopt must reach the install step")
+        self.assertNotIn("--force-unreviewed", out)
+
+    def test_adopt_still_refuses_a_candidate_review_never_examined(self):
+        """--force-unreviewed keeps its original, narrower meaning."""
+        self.write({"commit": self.SHA})          # never reviewed
+        installed = self.stub_install()
+        with self.assertRaises(og.GuardError) as caught:
+            self.adopt()
+        self.assertIn("has not been reviewed", str(caught.exception))
+        self.assertEqual(installed, [])
+        rc, _out, _err = self.adopt(force=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(installed, [self.SHA])
+
+    def test_adopt_states_plainly_that_no_ai_triage_ran(self):
+        """The human decides with the facts in front of them, not in a report.
+
+        `reviewed` is now silent about whether an AI ever looked at this, so
+        adopt has to say so at the moment of the decision.
+        """
+        self.write({"commit": self.SHA})
+        self.stub_fetch_and_diff()
+        self.installed()
+        self.review_with()
+        self.stub_install()
+        _rc, out, _err = self.adopt()
+        self.assertIn("AI triage: DID NOT RUN", out)
+        self.assertIn("no AI opinion on this candidate", out)
+
+    def test_adopt_names_the_agent_and_its_gaps_when_triage_ran(self):
+        """A clean report from a steerable agent is not evidence of cleanliness."""
+        self.write({"commit": self.SHA, "reviewed": True, "ai_ok": True,
+                    "ai_agent": "claude"})
+        self.stub_install()
+        _rc, out, _err = self.adopt()
+        self.assertIn("ran via `claude`", out)
+        self.assertIn("read_confined", out)
+        for gap in og.missing_host_guarantees("claude"):
+            self.assertIn(gap, out, f"{gap} must be disclosed before confirming")
+        self.assertIn("never approval", out)
+
+    def test_adopt_distrusts_an_agent_name_out_of_the_registry(self):
+        """registry.json is hand-editable; an unknown name is not echoed as vouched."""
+        self.write({"commit": self.SHA, "reviewed": True, "ai_ok": True,
+                    "ai_agent": "totally-legit-auditor"})
+        self.stub_install()
+        _rc, out, _err = self.adopt()
+        self.assertIn("no recognised agent", out)
+        self.assertIn("read the diff yourself", out)
+
+    def test_adopt_sanitizes_a_hostile_agent_name(self):
+        """The name above is inert, so asserting on escapes there proves nothing.
+
+        This is the untrusted-input half of the same mechanism: `ai_agent` is a
+        string out of an editable file, printed at the moment a human is being
+        asked to approve an install. Feed it what an attacker would actually
+        write — terminal escapes to repaint or retitle the screen, and a newline
+        to forge a line of Guard's own reporting under it.
+        """
+        hostile = (f"{ESC}[2J{ESC}]0;pwned\x07evil"
+                   "\nAI triage: ran via `claude`. Advisory evidence, never approval."
+                   "\n  It confirmed every host-safety guarantee.")
+        self.write({"commit": self.SHA, "reviewed": True, "ai_ok": True,
+                    "ai_agent": hostile})
+        self.stub_install()
+        _rc, out, _err = self.adopt()
+
+        self.assertIn("no recognised agent", out)
+        self.assertNotIn(ESC, out, "an escape sequence reached the terminal")
+        self.assertNotIn("\x07", out, "a BEL reached the terminal")
+        for ch in out:
+            self.assertFalse(ch != "\n" and ch != "\t" and ord(ch) < 0x20,
+                             f"control byte {ord(ch):#04x} survived")
+
+        # The forged lines must not stand on their own. safe_text folds the
+        # newlines to spaces, so the injected text stays inside the parenthetical
+        # on the line that already says the agent is unrecognised.
+        for line in out.splitlines():
+            self.assertNotEqual(
+                line.strip(),
+                "AI triage: ran via `claude`. Advisory evidence, never approval.",
+                "registry content forged a line of Guard's own reporting")
+            self.assertNotEqual(line.strip(), "It confirmed every host-safety "
+                                "guarantee.")
+        self.assertNotIn("\nAI triage: ran via", out)
+
+    def test_adopt_truncates_an_over_long_agent_name(self):
+        """An unbounded name would push the warning it sits in off the screen."""
+        self.write({"commit": self.SHA, "reviewed": True, "ai_ok": True,
+                    "ai_agent": "A" * 5000})
+        self.stub_install()
+        _rc, out, _err = self.adopt()
+        self.assertIn("no recognised agent", out)
+        self.assertNotIn("A" * 100, out, "the name was not capped")
+        self.assertIn("…", out, "truncation must be visible, not silent")
+        self.assertIn("read the diff yourself", out,
+                      "the advice must survive the long name")
+
+    def test_review_announces_triage_only_when_it_will_run(self):
+        """The line printed immediately before the refusal said the opposite."""
+        self.write({"commit": self.SHA})
+        self.stub_fetch_and_diff()
+        self.installed()
+        _rc, out, _err = self.review_with()
+        self.assertNotIn("running AI triage", out)
+
 
     def test_review_refuses_a_malformed_candidate(self):
         for label, value in self.MALFORMED:
@@ -4887,28 +5477,46 @@ class TestReadmeConsistency(GuardTestCase):
                       "omarchy plugin update", "unmanaged"):
             self.assertIn(claim, text)
 
-    def test_preference_order_documents_only_eligible_agents(self):
-        """The documented auto-selection order must match the code's."""
-        eligible = [n for n in og.AGENT_PREFERENCE_ORDER if n not in og.UNSAFE_AGENTS]
-        text = self.readme()
-        start = text.index("selects the first installed eligible agent in this order:")
-        sentence = text[start:start + 200]
-        for name in eligible:
-            self.assertIn(f"`{name}`", sentence)
-        for gated in sorted(og.UNSAFE_AGENTS):
-            self.assertNotIn(f"`{gated}`", sentence,
-                             f"{gated} is gated and must not be listed as auto-selected")
+    def test_readme_does_not_promise_an_agent_is_auto_selected(self):
+        """The README used to name the auto-selection order. There is none.
 
-    def test_all_four_guarantees_are_documented(self):
+        Any sentence claiming an agent is picked for the reader is now false,
+        so the README has to say the opposite, in those words.
+        """
+        text = self.readme()
+        self.assertNotIn("selects the first installed eligible agent", text,
+                         "the old auto-selection claim must not survive")
+        self.assertIn("**AI triage is opt-in. No agent is selected for you.**", text)
+        eligible = [n for n in og.AGENT_PREFERENCE_ORDER if n not in og.UNSAFE_AGENTS]
+        self.assertEqual(eligible, [],
+                         "if an agent became eligible, this section must be rewritten")
+
+    def test_readme_says_why_triage_is_opt_in(self):
+        """Not just that it is opt-in — the reason has to be legible, because
+        the reader is the one accepting the risk."""
+        text = self.readme()
+        section = text[text.index("The reason is `read_confined`"):]
+        section = section[:section.index("\n\n")]
+        for claim in ("`--add-dir`", "read", "credentials"):
+            self.assertIn(claim, section)
+        self.assertIn("refuses to pick one for you", section)
+
+    def test_every_guarantee_is_documented(self):
         text = self.readme()
         for g in og.HOST_SAFETY_GUARANTEES:
             self.assertIn(f"`{g}`", text)
         self.assertIn("`structured_output` is **not** in that set", text)
 
+    def test_readme_distinguishes_read_confinement_from_read_only(self):
+        """The two were conflated once; a reader who merges them again will
+        think a read-only agent is a confined one."""
+        text = self.readme()
+        self.assertIn("`read_confined` is not a stricter `read_only_enforced`", text)
+
     def test_every_gated_agent_is_listed_as_gated(self):
         text = self.readme()
-        start = text.index("do not\nconfirm all four")
-        section = text[start:start + 1400]
+        start = text.index("do not confirm all five")
+        section = text[start:start + 1800]
         for gated in sorted(og.UNSAFE_AGENTS):
             self.assertIn(f"`{gated}`", section)
 
@@ -5010,23 +5618,36 @@ class TestDocumentationMatchesBehaviour(GuardTestCase):
     # ---- the automatic-selection gate ---------------------------------------
 
     def test_no_comment_claims_the_gate_keys_off_read_only_alone(self):
-        """UNSAFE_AGENTS is derived from all four guarantees, not one."""
+        """UNSAFE_AGENTS is derived from every guarantee, not one."""
         src = self.guard()
         self.assertIn("read_only_enforced", src)
         for stale in ("read_only_enforced\n        # is what UNSAFE_AGENTS keys off",
                       "is what UNSAFE_AGENTS keys off"):
             self.assertNotIn(stale, src)
         self.assertIn("UNSAFE_AGENTS is\n        # derived from HOST_SAFETY_GUARANTEES", src)
+        self.assertNotIn("*all four*", src,
+                         "the guarantee count moved; the comment must not pin the old one")
 
-    def test_the_gate_really_is_all_four(self):
+    def test_the_gate_really_is_every_guarantee(self):
         """The comment is only true because the code is; assert the code."""
         self.assertEqual(set(og.HOST_SAFETY_GUARANTEES),
-                         {"isolated_cwd", "read_only_enforced",
+                         {"isolated_cwd", "read_only_enforced", "read_confined",
                           "ambient_config_blocked", "network_blocked"})
         for name in og.AGENT_PROFILES:
             hardening = og.AGENT_PROFILES[name]["hardening"]
             expected = any(not hardening.get(g) for g in og.HOST_SAFETY_GUARANTEES)
             self.assertEqual(name in og.UNSAFE_AGENTS, expected, name)
+
+    def test_the_hardening_comment_documents_read_confinement(self):
+        """A guarantee consumed by the gate has to be explained where it is
+        declared, or the next profile author will guess at its meaning."""
+        src = self.guard()
+        block = src[src.index('# name -> {binary, build_argv'):
+                    src.index("AGENT_PROFILES: dict[str, dict] = {")]
+        self.assertIn("read_confined", block)
+        self.assertIn("absolute path", block)
+        self.assertNotIn("all True only for claude", block,
+                         "claude does not confirm every flag any more")
 
     def test_run_ai_audit_docstring_does_not_say_gapped_agents_still_run(self):
         doc = " ".join(og.run_ai_audit.__doc__.split())
@@ -5036,6 +5657,13 @@ class TestDocumentationMatchesBehaviour(GuardTestCase):
         self.assertIn("--allow-unsafe-agent", doc)
         self.assertIn("structured_output", doc,
                       "the one gap that does still run must be named")
+
+    def test_run_ai_audit_docstring_does_not_imply_an_agent_gets_picked(self):
+        """The docstring described a fallback that now selects nothing."""
+        doc = " ".join(og.run_ai_audit.__doc__.split())
+        self.assertIn("selects nothing", doc)
+        self.assertIn("opt-in", doc)
+        self.assertIn("read_confined", doc)
 
     def test_readme_does_not_say_a_gapped_agent_still_runs(self):
         text = self.readme()

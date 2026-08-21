@@ -19,7 +19,7 @@ diff sits beside it for exactly that reason.
 
 Verbs (the fixed IPC surface a UI may call):
     check              poll every registered remote, notify on new commits
-    review <id>        fetch + diff + AI-triage the pending candidate
+    review <id>        fetch + diff the pending candidate (AI triage is opt-in)
     adopt  <id>        install the reviewed candidate (human-gated)
 
 Everything else (enroll/list/status/report/diff/remove/install-timer) is
@@ -43,6 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 
@@ -936,11 +937,23 @@ def defuse_symlinks(root: Path) -> list[str]:
 
 
 def audit_env(profile: dict | None = None) -> dict:
-    """A minimal environment; the audit inherits no ambient configuration.
+    """An allowlisted environment: only `keep` below, plus this agent's own auth.
 
-    Only the selected agent's own auth variables (`profile["env_extra"]`) are
-    layered on top of a fixed baseline — least privilege: an agent that was
-    not selected for this run never sees another agent's credentials.
+    Narrower than it once claimed. The old wording, "the audit inherits no
+    ambient configuration", was not true and the per-agent profile notes
+    contradicted it: `HOME` is on the keep list, and $HOME is the primary
+    carrier of ambient agent configuration — ~/.claude, ~/.config/<agent>, MCP
+    server definitions, instruction files. Dropping it is not currently an
+    option, since the CLIs resolve their own credentials and runtime state
+    through it. quarantine_agent_config handles the *candidate* tree's config;
+    the host's own is still reachable, and `ambient_config_blocked` in each
+    profile records how much of it that agent suppresses.
+
+    What is true: the variable set is an allowlist, not the caller's environment
+    minus a denylist, so an unrelated variable is dropped by default rather than
+    by having been thought of. And only the selected agent's own auth variables
+    (`profile["env_extra"]`) are layered on top — least privilege: an agent that
+    was not selected for this run never sees another agent's credentials.
     """
     keep = [
         "PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "SHELL",
@@ -1148,12 +1161,22 @@ def _crush_parse(proc: subprocess.CompletedProcess, sandbox_path: Path) -> tuple
 
 
 # name -> {binary, build_argv, parse, env_extra, hardening, notes}
-# "hardening" flags (all True only for claude, the original integration):
+# "hardening" flags. No agent has all of them: read_confined is False for every
+# supported CLI, claude and copilot included (see below).
 #   isolated_cwd        — working directory is an empty scratch dir, not the
 #                          candidate tree, so this agent's own project-config
 #                          auto-discovery finds nothing of the candidate's
 #   read_only_enforced   — shell execution / file writes are actually blocked,
 #                          not just "the model was asked nicely not to"
+#   read_confined        — the agent's file reads are restricted to the candidate
+#                          copy, so an instruction injected into the reviewed
+#                          repository cannot make it read unrelated host files
+#                          (SSH keys, provider credentials, shell history, other
+#                          plugins) by absolute path. Distinct from
+#                          read_only_enforced, which is about writes: a purely
+#                          read-only agent still reaches the host if what it
+#                          reads is unbounded, and its report is an exfiltration
+#                          channel for whatever it read.
 #   ambient_config_blocked — MCP servers / hooks / instructions beyond what
 #                          quarantine_agent_config catches are suppressed
 #   structured_output    — the report is extracted via a confirmed schema/
@@ -1165,9 +1188,21 @@ AGENT_PROFILES: dict[str, dict] = {
         "env_extra": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
                       "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"),
         "hardening": {"isolated_cwd": True, "read_only_enforced": True,
+                      "read_confined": False,
                       "ambient_config_blocked": True, "structured_output": True,
                       "network_blocked": True},
-        "notes": None,
+        "notes": ("Read confinement is unconfirmed. `--allowedTools Read Grep Glob` "
+                  "with `--permission-mode dontAsk` grants those tools without a "
+                  "prompt, and `--add-dir` *widens* the accessible set to include the "
+                  "candidate copy rather than fencing reads to it; no flag was found "
+                  "that bounds Read/Grep/Glob to one directory. The run also keeps "
+                  "$HOME and is handed this agent's own provider credentials. A prompt "
+                  "injected into the reviewed repository can therefore ask for an "
+                  "absolute path outside the copy and have the contents quoted back "
+                  "into the triage report. Confining reads needs an OS-level sandbox "
+                  "this tool does not yet build, so the guarantee is recorded as "
+                  "absent and claude is behind the explicit "
+                  "--agent claude --allow-unsafe-agent opt-in."),
     },
     "codex": {
         "binary": "codex", "build_argv": _codex_argv, "parse": _codex_parse,
@@ -1175,10 +1210,12 @@ AGENT_PROFILES: dict[str, dict] = {
         # read_only_enforced and network_blocked are False because neither is
         # confirmed, and these flags are consumed as guarantees: UNSAFE_AGENTS is
         # derived from HOST_SAFETY_GUARANTEES, so an agent is auto-selectable only
-        # when it confirms *all four*. Claiming either of these on an inference
-        # would let codex be auto-selected on a promise the notes themselves do
-        # not make. An unconfirmed guarantee has to read as absent, not as true.
+        # when it confirms *every one of them*. Claiming either of these on an
+        # inference would let codex be auto-selected on a promise the notes
+        # themselves do not make. An unconfirmed guarantee has to read as absent,
+        # not as true.
         "hardening": {"isolated_cwd": True, "read_only_enforced": False,
+                      "read_confined": False,
                       "ambient_config_blocked": True, "structured_output": True,
                       "network_blocked": False},
         "notes": ("`--sandbox read-only` is an OS-level sandbox rather than tool "
@@ -1196,6 +1233,7 @@ AGENT_PROFILES: dict[str, dict] = {
         "binary": "gemini", "build_argv": _gemini_argv, "parse": _gemini_parse,
         "env_extra": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         "hardening": {"isolated_cwd": True, "read_only_enforced": True,
+                      "read_confined": False,
                       "ambient_config_blocked": True, "structured_output": True,
                       "network_blocked": False},
         "notes": ("No flag found to disable web-fetch/web-search tools specifically; "
@@ -1208,6 +1246,7 @@ AGENT_PROFILES: dict[str, dict] = {
         "binary": "grok", "build_argv": _grok_argv, "parse": _grok_parse,
         "env_extra": ("XAI_API_KEY",),
         "hardening": {"isolated_cwd": False, "read_only_enforced": True,
+                      "read_confined": False,
                       "ambient_config_blocked": False, "structured_output": True,
                       "network_blocked": True},
         "notes": ("No --add-dir equivalent found, so the working directory is the "
@@ -1220,15 +1259,30 @@ AGENT_PROFILES: dict[str, dict] = {
         "binary": "copilot", "build_argv": _copilot_argv, "parse": _copilot_parse,
         "env_extra": ("GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"),
         "hardening": {"isolated_cwd": True, "read_only_enforced": True,
+                      "read_confined": False,
                       "ambient_config_blocked": True, "structured_output": False,
                       "network_blocked": True},
-        "notes": ("Output is a JSONL event stream with no confirmed schema; the report "
-                  "is extracted heuristically (last text-bearing field seen)."),
+        "notes": ("Read confinement is unconfirmed. `--allow-all-tools` minus "
+                  "`shell`/`write`/`url` leaves the read tools enabled with no "
+                  "approval prompt, and `-C <scratch>` plus `--add-dir <copy>` "
+                  "*widens* the accessible set to include the candidate copy rather "
+                  "than fencing reads to it; no deny-tool or path-scoping flag was "
+                  "found that bounds reads to one directory. The run also keeps $HOME "
+                  "and is handed this agent's own GitHub tokens. A prompt injected "
+                  "into the reviewed repository can therefore ask for an absolute path "
+                  "outside the copy and have the contents quoted back into the triage "
+                  "report. Confining reads needs an OS-level sandbox this tool does "
+                  "not yet build, so the guarantee is recorded as absent and copilot "
+                  "is behind the explicit --agent copilot --allow-unsafe-agent opt-in. "
+                  "Separately: output is a JSONL event stream with no confirmed "
+                  "schema; the report is extracted heuristically (last text-bearing "
+                  "field seen)."),
     },
     "opencode": {
         "binary": "opencode", "build_argv": _opencode_argv, "parse": _opencode_parse,
         "env_extra": (),
         "hardening": {"isolated_cwd": False, "read_only_enforced": False,
+                      "read_confined": False,
                       "ambient_config_blocked": False, "structured_output": False,
                       "network_blocked": False},
         "notes": ("No flag found to restrict tool availability to read-only, or to "
@@ -1241,6 +1295,7 @@ AGENT_PROFILES: dict[str, dict] = {
         "binary": "crush", "build_argv": _crush_argv, "parse": _crush_parse,
         "env_extra": (),
         "hardening": {"isolated_cwd": False, "read_only_enforced": False,
+                      "read_confined": False,
                       "ambient_config_blocked": False, "structured_output": False,
                       "network_blocked": False},
         "notes": ("Weakest supported agent, and the only one with an open correctness "
@@ -1261,7 +1316,15 @@ AGENT_PROFILES: dict[str, dict] = {
     },
 }
 
-# Preference order when no --agent/$OMARCHY_GUARD_AGENT is given: most-hardened first.
+# Most-hardened first. This was the automatic-selection order; with no agent
+# eligible it now only orders how agents are *listed*. Precisely where, because
+# an earlier version of this comment claimed "help text" and was wrong at the
+# time: the refusal messages in run_ai_audit, the eligible-agent clause of
+# agent_flag_help(), and the fallback loop that will pick one again if an agent
+# ever confirms every guarantee. Not the argparse `choices` (sorted names) and
+# not the --allow-unsafe-agent list (sorted UNSAFE_AGENTS), both of which sort
+# alphabetically so the visible option list is stable. It is not itself a
+# selection.
 AGENT_PREFERENCE_ORDER = ["claude", "codex", "copilot", "gemini", "grok", "opencode", "crush"]
 
 # The guarantees an agent must have *confirmed* before it may be chosen without
@@ -1271,14 +1334,36 @@ AGENT_PREFERENCE_ORDER = ["claude", "codex", "copilot", "gemini", "grok", "openc
 #   isolated_cwd           - the agent's own project-config auto-discovery runs
 #                            against the candidate tree if the cwd is not separate
 #   read_only_enforced     - shell/write tools reachable from the review
+#   read_confined          - reads reachable outside the candidate copy
 #   ambient_config_blocked - ambient/MCP config the candidate can influence
 #   network_blocked        - exfiltration, or fetching a second stage
 #
-# All four are required together. Gating on read-only alone was too narrow: an
+# read_confined is a separate path to the host from read_only_enforced, not a
+# weaker version of it. read_only_enforced is about writes and execution: it
+# says the agent cannot change this machine. It says nothing about what the
+# agent may *look at*. Triage runs the agent with $HOME intact and that agent's
+# own provider credentials in its environment, and the whole point of the run is
+# that its output is written into a report a human then reads. So an agent that
+# is perfectly read-only, but whose reads are not fenced to the candidate copy,
+# is still a disclosure path: text planted in the reviewed repository asks it to
+# read ~/.ssh/id_ed25519 or ~/.config/*/credentials by absolute path, and the
+# contents land in the report. Nothing about "no writes" prevents that.
+#
+# No supported CLI confirms read_confined today. --add-dir and its equivalents
+# widen the set of readable directories; none of them narrows it, and none of
+# the agents exposes a flag that bounds Read/Grep/Glob to a single tree. Earning
+# it needs an OS-level sandbox (a mount namespace, Landlock, or similar) that
+# this tool does not build. Until then the honest value is False everywhere —
+# see the codex note below: an unconfirmed guarantee has to read as absent, not
+# as true — and the practical consequence is that nothing is auto-selected and
+# AI triage is opt-in, requiring `--agent <name>` *and* `--allow-unsafe-agent`.
+#
+# All of them are required together. Gating on read-only alone was too narrow: an
 # agent that cannot write but can still reach the network, or still auto-loads
-# config out of the untrusted tree, is not safe to select silently. The report's
-# hardening caveat is printed after the agent has already run, which is
-# disclosure, not protection; the opt-in is the protection.
+# config out of the untrusted tree, or can still read this machine's secrets, is
+# not safe to select silently. The report's hardening caveat is printed after the
+# agent has already run, which is disclosure, not protection; the opt-in is the
+# protection.
 #
 # structured_output is deliberately NOT required here. A best-effort parse can
 # produce a wrong or truncated report — a correctness problem the report caveat
@@ -1287,14 +1372,16 @@ AGENT_PREFERENCE_ORDER = ["claude", "codex", "copilot", "gemini", "grok", "openc
 # Missing guarantees differ in kind, and the per-agent "notes" carry that:
 # opencode and crush expose no read-only mode at all; codex documents one whose
 # effect on the candidate directory is unverified; gemini has no confirmed
-# network block; grok neither isolates the cwd nor blocks ambient config. This
-# gate asks only whether every required guarantee is confirmed.
+# network block; grok neither isolates the cwd nor blocks ambient config; claude
+# and copilot are hardened on every other axis and gated solely on read
+# confinement. This gate asks only whether every required guarantee is confirmed.
 #
 # Derived from the profiles rather than hand-listed, so a new weak profile is
 # covered the moment it fails any guarantee.
 HOST_SAFETY_GUARANTEES = (
     "isolated_cwd",
     "read_only_enforced",
+    "read_confined",
     "ambient_config_blocked",
     "network_blocked",
 )
@@ -1310,7 +1397,127 @@ UNSAFE_AGENTS = frozenset(
     name for name in AGENT_PROFILES
     if missing_host_guarantees(name)
 )
+# Retained, but it no longer grants anything. Accepting an unconfined agent is
+# a per-invocation act, so it has to be spelled on that invocation's command
+# line: `--allow-unsafe-agent`. An exported variable is the opposite — it is
+# written once and then applies to every later run, including runs whose
+# operator never saw the risk being accepted. Exported alongside
+# $OMARCHY_GUARD_AGENT it re-armed exactly the automatic, no-flags launch of an
+# agent against untrusted repository content that this gate exists to remove.
+#
+# It is still *recognised* rather than deleted, because it shipped documented as
+# equivalent to the flag: someone has it in a shell profile and believes it is
+# their acceptance. Silently ignoring it would leave them refused with no idea
+# why. So it is read for one purpose only — to say plainly that it no longer
+# grants and that the flag is required. See env_override_is_inert().
 UNSAFE_AGENT_ENV = "OMARCHY_GUARD_ALLOW_UNSAFE_AGENT"
+AGENT_SELECT_ENV = "OMARCHY_GUARD_AGENT"
+
+# The sentence appended wherever a refusal is produced while the retired
+# variable is set, so the message answers "but I set that" rather than leaving
+# it to be guessed at.
+ENV_OVERRIDE_INERT_NOTE = (
+    f"(Note: `{UNSAFE_AGENT_ENV}` is set in this environment. It no longer "
+    "grants anything — accepting an unconfined agent is a per-run act and must "
+    "be spelled `--allow-unsafe-agent` on the command line of the run that "
+    "accepts it. Unset it.)")
+
+
+def env_override_is_inert() -> bool:
+    """True when the retired override variable is set to its old granting value.
+
+    Used only to explain itself. Nothing branches on this to permit a run.
+    """
+    return os.environ.get(UNSAFE_AGENT_ENV, "") == "1"
+
+
+def _and_join(items: list[str], empty: str | None = None) -> str:
+    """`a`, `a and b`, `a, b and c` — for guarantee names inside a sentence.
+
+    The messages here name a derived, possibly-empty list in running prose;
+    joining with ", " alone produced text that read as a truncated list.
+
+    `empty` is the phrase to use when `items` is empty, and callers that can
+    pass an empty list must supply it. It used to be an unconditional built-in
+    fallback ("every host-safety guarantee"), which is right only where empty
+    means "confirms none of them" and would be exactly backwards where empty
+    means "nothing is missing" — a wrong-in-production sentence that nothing
+    would have caught. Making it a parameter forces each call site to say which
+    of the two it means, and a caller that genuinely cannot pass an empty list
+    says so by omitting it and getting a ValueError if it is ever wrong.
+    """
+    names = [f"`{i}`" for i in items]
+    if not names:
+        if empty is None:
+            raise ValueError("_and_join got an empty list and no `empty` phrase")
+        return empty
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def universal_host_gaps() -> list[str]:
+    """Guarantees that *no* supported agent confirms, in the canonical order.
+
+    Today this is ["read_confined"], which is why UNSAFE_AGENTS is every agent
+    and nothing is auto-selected. Derived rather than hardcoded so that the
+    messages built from it stop claiming a universal gap the moment one agent
+    earns the guarantee, and so a second universal gap would be named too.
+    """
+    return [g for g in HOST_SAFETY_GUARANTEES
+            if all(not AGENT_PROFILES[n]["hardening"].get(g) for n in AGENT_PROFILES)]
+
+
+def agent_flag_help() -> str:
+    """--agent help, derived so it cannot outlive the facts it states.
+
+    Every runtime refusal derives "nothing is auto-selected" from the profiles;
+    this string used to assert it as static prose, which would have become a lie
+    the day one agent earned the missing guarantee. Same source, same answer.
+    """
+    eligible = [n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS]
+    base = f"AI CLI to use for triage (default: ${AGENT_SELECT_ENV}). "
+    if not eligible:
+        gaps = _and_join(universal_host_gaps(), "every host-safety guarantee")
+        return (base + f"No agent is chosen automatically: none confirms {gaps}, "
+                "so AI triage runs only when you name one here and pass "
+                "--allow-unsafe-agent on the same command line")
+    return (base + "Otherwise the first installed of "
+            f"{', '.join(eligible)} — the agents confirming every host-safety "
+            "guarantee — is chosen automatically; any other agent must be named "
+            "here and accepted with --allow-unsafe-agent")
+
+
+def allow_unsafe_flag_help() -> str:
+    """--allow-unsafe-agent help, with the empty case handled rather than printed.
+
+    The gated set is derived, so it can in principle be empty; interpolating it
+    unguarded rendered "guarantees (); triage may then ..." — the same dangling
+    parenthetical the refusal messages were reworked to avoid.
+
+    The two cases get two separately written sentences, deliberately. The empty
+    branch used to reuse the gated branch's trailing clause with its leading
+    semicolon sliced off, which left the rest of that clause attached: the help
+    said the flag "permits nothing" and then described, in the same breath, what
+    it permits. Worse, every word of that clause is false when nothing is gated —
+    with all guarantees confirmed the flag unlocks no agent, is not required
+    alongside --agent, and triage runs without it. A sentence assembled from the
+    other branch's premises cannot be right here, so it is written out in full.
+    """
+    gated = sorted(UNSAFE_AGENTS)
+    if not gated:
+        return ("permit an agent without confirmed host-safety guarantees. Every "
+                "supported agent currently confirms all of them, so there is no "
+                "agent for this flag to permit: passing it has no effect, and "
+                "triage runs without it")
+    scope = ("— currently every supported agent — " if len(gated) == len(AGENT_PROFILES)
+             else "")
+    return ("permit an agent without confirmed host-safety guarantees "
+            f"{scope}({', '.join(gated)}); triage may then let the reviewed "
+            "repository read files on this machine, or run commands on it. "
+            "Required together with --agent for triage to run at all. Accepted "
+            "per run, on this command line only: no environment variable grants it")
+
 
 _HARDENING_GAP_LABELS = {
     "isolated_cwd": "the review's working directory could not be kept separate from "
@@ -1318,6 +1525,11 @@ _HARDENING_GAP_LABELS = {
         "against the (quarantined) candidate directory directly",
     "read_only_enforced": "shell/write tool access could not be confirmed restricted "
         "to read-only for this agent",
+    "read_confined": "this agent's file reads could not be confined to the candidate "
+        "copy, so an instruction planted in the reviewed repository could have made it "
+        "read unrelated files on this machine — SSH keys, provider credentials, shell "
+        "history, other plugins — by absolute path and quote their contents into "
+        "its report",
     "ambient_config_blocked": "this agent's ambient/MCP configuration could not be "
         "fully suppressed beyond the quarantine step",
     "structured_output": "this report was extracted with a best-effort heuristic, not "
@@ -1335,10 +1547,29 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
 
     Returns (report, ran_ok, quarantined, agent_used). `agent` selects which
     AI CLI to use (see AGENT_PROFILES); falls back to $OMARCHY_GUARD_AGENT,
-    then the first available in AGENT_PREFERENCE_ORDER with every host-safety
-    guarantee confirmed. Agents in UNSAFE_AGENTS are never selected automatically
-    and need `allow_unsafe` (--allow-unsafe-agent / $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT)
-    even when named explicitly.
+    then to the first available in AGENT_PREFERENCE_ORDER with every host-safety
+    guarantee confirmed. Agents in UNSAFE_AGENTS are never selected
+    automatically, and naming one is not enough on its own: it also needs
+    `allow_unsafe`, which comes only from `--allow-unsafe-agent` on the command
+    line of this invocation.
+
+    Selection and acceptance are deliberately different kinds of act, and only
+    one of them is a security decision. *Which* agent to prefer is a taste
+    setting, so $OMARCHY_GUARD_AGENT may still supply it. *Accepting* that the
+    agent can read this machine while it reads an untrusted repository is the
+    security decision, so it is per-invocation and argv-only. No environment
+    variable grants it; $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT used to and no longer
+    does (see UNSAFE_AGENT_ENV). An agent named by the variable, with no flag,
+    is refused exactly like an agent named by --agent with no flag.
+
+    As of today the automatic fallback selects nothing: no supported CLI
+    confirms `read_confined`, so UNSAFE_AGENTS is every agent and the eligible
+    list is empty. AI triage is therefore opt-in — it runs only when an agent is
+    named *and* `allow_unsafe` is passed. Called without `allow_unsafe` it
+    returns a refusal explaining that, and it never launches a CLI that was not
+    accepted on this run's command line. The selection code stays derived rather
+    than short-circuited so that an agent that later earns read confinement
+    becomes auto-selectable again with no change here.
 
     Hardening varies by agent — see each profile's "hardening" dict. An agent
     missing any of HOST_SAFETY_GUARANTEES is not merely caveated: it is never
@@ -1358,8 +1589,11 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
     itself instead, relying more heavily on quarantine_agent_config as the
     primary defense.
     """
-    allow_unsafe = allow_unsafe or os.environ.get(UNSAFE_AGENT_ENV, "") == "1"
-    selected_name = agent or os.environ.get("OMARCHY_GUARD_AGENT")
+    # `allow_unsafe` arrives from argv and is used exactly as passed. It is
+    # NOT widened by the environment: see UNSAFE_AGENT_ENV for why acceptance
+    # cannot be a standing setting. The variable is read only to explain itself.
+    env_note = f" {ENV_OVERRIDE_INERT_NOTE}" if env_override_is_inert() else ""
+    selected_name = agent or os.environ.get(AGENT_SELECT_ENV)
     if selected_name:
         profile = AGENT_PROFILES.get(selected_name)
         if profile is None:
@@ -1367,12 +1601,32 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
                     f"agents: {', '.join(AGENT_PROFILES)}._\n"), False, [], selected_name
         if selected_name in UNSAFE_AGENTS and not allow_unsafe:
             gaps = ", ".join(missing_host_guarantees(selected_name))
-            return (f"_AI triage refused: `{selected_name}` does not have confirmed "
-                    f"host-safety guarantees (missing: {gaps}), so triage may let the "
-                    "reviewed repository reach this machine. Pass "
-                    f"`--allow-unsafe-agent` (or set `{UNSAFE_AGENT_ENV}=1`) to accept "
-                    "that, or choose an agent with all of them confirmed: "
-                    f"{', '.join(n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS)}._\n"
+            # The closing clause used to offer "an agent with all of them
+            # confirmed" and interpolate the eligible list. That list is empty
+            # now, which would print a dangling "confirmed: ." — so say instead
+            # which guarantee nothing confirms, and why switching agents will
+            # not help. Both halves stay derived: if some agent later earns
+            # every guarantee, the offer comes back on its own.
+            alternatives = [n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS]
+            if alternatives:
+                tail = ("or choose an agent with all of them confirmed: "
+                        f"{', '.join(alternatives)}.")
+            else:
+                # Empty universal gaps here does not mean "nothing is missing":
+                # this branch is reached only because no agent confirms them
+                # all, so the collective phrase is the correct fallback.
+                shared = _and_join(universal_host_gaps(), "every host-safety guarantee")
+                tail = ("There is no safer agent to switch to: no supported agent "
+                        f"confirms {shared} today, so this opt-in is how AI "
+                        "triage runs at all.")
+            named_by = ("--agent" if agent
+                        else f"${AGENT_SELECT_ENV}, which selects but never accepts")
+            return (f"_AI triage refused: `{selected_name}` (named by {named_by}) does "
+                    f"not have confirmed host-safety guarantees (missing: {gaps}), so "
+                    "triage may let the reviewed repository reach this machine. Pass "
+                    "`--allow-unsafe-agent` on this command line to accept that for "
+                    f"this run — it is the only way to accept it, and no environment "
+                    f"variable grants it. {tail}{env_note}_\n"
                     ), False, [], selected_name
         if shutil.which(profile["binary"]) is None:
             return (f"_AI triage unavailable: the `{profile['binary']}` CLI is not "
@@ -1383,12 +1637,27 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
         # review selection must not quietly widen what the candidate can reach
         # just because the safer CLIs happen to be uninstalled.
         #
-        # `allow_unsafe` deliberately does NOT widen this list. The override says
-        # "I accept this specific agent", which is only meaningful for an agent
-        # someone actually named; letting it also unlock automatic selection would
-        # turn a per-run acceptance into a standing one, and $OMARCHY_GUARD_ALLOW_
-        # UNSAFE_AGENT exported in a shell profile would quietly re-arm the default
-        # this gate exists to remove. Naming the agent stays a separate, required act.
+        # `allow_unsafe` deliberately does NOT widen this list. The flag says "I
+        # accept this specific agent", which is only meaningful for an agent
+        # someone actually named, so naming stays a separate, required act.
+        #
+        # What is actually enforced, stated exactly, because the earlier version
+        # of this comment claimed more than the code did:
+        #
+        #   * Acceptance comes from argv and nowhere else. `--allow-unsafe-agent`
+        #     must be on the command line of this invocation. No environment
+        #     variable produces it — $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT used to and
+        #     was removed precisely because, exported next to
+        #     $OMARCHY_GUARD_AGENT, the pair re-armed a no-flags automatic launch:
+        #     a bare `review <id>` ran an unconfined agent against untrusted
+        #     repository content. A standing acceptance is not an acceptance.
+        #   * Selection may still come from $OMARCHY_GUARD_AGENT, and grants
+        #     nothing by itself. An agent named that way with no flag is refused
+        #     identically to one named by --agent with no flag; the refusal says
+        #     which one named it.
+        #   * This loop therefore cannot reach an unsafe agent by any route.
+        #     `eligible` excludes UNSAFE_AGENTS unconditionally, and no caller
+        #     input relaxes that.
         eligible = [n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS]
         for name in eligible:
             candidate = AGENT_PROFILES[name]
@@ -1396,8 +1665,39 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
                 selected_name, profile = name, candidate
                 break
         if profile is None:
-            skipped = [n for n in AGENT_PREFERENCE_ORDER
-                       if n in UNSAFE_AGENTS and shutil.which(AGENT_PROFILES[n]["binary"])]
+            installed = [n for n in AGENT_PREFERENCE_ORDER
+                         if shutil.which(AGENT_PROFILES[n]["binary"])]
+            if not eligible:
+                # The live branch today. There is no eligible agent at all, so
+                # the old message would have read "none of the AI CLIs with
+                # confirmed host-safety guarantees () are installed" — an empty
+                # parenthetical, and wrong about the cause: the blocker is that
+                # nothing is auto-selectable, not that nothing is installed.
+                # Name the shared gap, name what *is* installed, and say exactly
+                # what turns triage on.
+                gaps = _and_join(universal_host_gaps(), "every host-safety guarantee")
+                why = (f"no supported AI CLI confirms {gaps}, so none of them is "
+                       "selected automatically any more")
+                if installed:
+                    have = ", ".join(f"`{n}`" for n in installed)
+                    how = (f"Installed here: {have}. To run triage anyway, name it "
+                           "with `--agent <name>` *and* pass `--allow-unsafe-agent` "
+                           "on the same command line, accepting for that run that "
+                           "triage may let the reviewed repository reach this "
+                           "machine. Both are argv-only; no environment variable "
+                           "turns triage on.")
+                else:
+                    have = ", ".join(f"`{n}`" for n in AGENT_PREFERENCE_ORDER)
+                    how = (f"No supported agent is installed either ({have}). Install "
+                           "one, then name it with `--agent <name>` *and* pass "
+                           "`--allow-unsafe-agent` on the same command line.")
+                return (f"_AI triage was not run: {why}. {how}{env_note} The diff "
+                        "and the integrity checks above are unaffected; only the "
+                        "AI's advisory opinion is missing._\n"), False, [], None
+            # Kept for the case where some agent does confirm every guarantee but
+            # is simply not installed: then "install one of these" is the right
+            # advice, and naming the gated ones is the useful footnote.
+            skipped = [n for n in installed if n in UNSAFE_AGENTS]
             extra = ""
             if skipped:
                 # Said the same way whether or not the override is set: it is not
@@ -1406,8 +1706,7 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
                          "confirmed host-safety guarantees; name it with `--agent` "
                          "*and* `--allow-unsafe-agent` if you accept that)")
             return (f"_AI triage unavailable: none of the AI CLIs with confirmed "
-                    f"host-safety guarantees "
-                    f"({', '.join(n for n in AGENT_PREFERENCE_ORDER if n not in UNSAFE_AGENTS)}) "
+                    f"host-safety guarantees ({', '.join(eligible)}) "
                     f"are installed{extra}._\n"
                     ), False, [], None
 
@@ -1470,9 +1769,19 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
             return (f"_AI triage ({selected_name}) failed (exit {proc.returncode}): "
                     f"{detail}_\n"), False, quarantined, selected_name
 
-        # Fail closed: `reviewed` gates adoption, so only output that parses per
-        # this agent's own contract counts as a review. Treating arbitrary stdout
-        # as success would let a crashed or truncated run unlock adoption.
+        # Fail closed, but note what that now means: `reviewed` no longer depends
+        # on this. It is set whenever review wrote the diff and the report, so a
+        # parse failure does not keep adoption locked and this check is not the
+        # backstop it once was.
+        #
+        # What it controls is `ai_ok`. Only output that parses per this agent's
+        # own contract counts as AI triage having happened; anything else leaves
+        # ai_ok False, and `adopt` then tells the human "AI triage: DID NOT RUN"
+        # before asking them to confirm. That disclosure is the whole consequence
+        # of this branch, so it is not redundant with anything and must not be
+        # dropped as such — and relaxing the parse contract here does not get
+        # caught downstream, it just quietly turns a crashed or truncated run
+        # into a report the human is told an AI produced.
         text, parsed_ok = profile["parse"](proc, sandbox_path)
         if not parsed_ok:
             body = strip_control((proc.stdout or "").strip())[:4000]
@@ -1494,8 +1803,8 @@ def run_ai_audit(tree: Path, plugin_id: str, new_sha: str, old_sha: str | None,
         if missing or notes:
             caveat_lines = [
                 f"> ⚠️ **AI triage ran via `{selected_name}`"
-                + (", which does not match every guarantee of the primary `claude` "
-                   "integration:**" if missing else " — verification notes:**")
+                + (", which does not confirm every hardening guarantee:**"
+                   if missing else " — verification notes:**")
             ]
             if missing:
                 caveat_lines += [f"> - {_HARDENING_GAP_LABELS.get(k, k)}" for k in missing]
@@ -1822,19 +2131,36 @@ def cmd_review(args) -> int:
         diff_path.write_text(raw_diff, encoding="utf-8")
         display_diff, diff_clipped = cap_text(raw_diff)
 
-        # Deliberately not "read-only, agent config neutralised": quarantine
-        # always happens, but read-only confinement is a per-agent guarantee
-        # that the explicitly opted-in agents do not have. Claiming it for every
-        # run would state as fact the very thing --allow-unsafe-agent waives.
-        # What each run actually got is in the report's hardening caveat.
-        print("  running AI triage (agent-configuration paths quarantined) ...")
+        # Announced only when triage is actually about to run. Triage is opt-in,
+        # so on the default path run_ai_audit returns a refusal — and printing
+        # "running AI triage ..." immediately before it told the operator the
+        # exact opposite of what happened.
+        #
+        # This condition is necessary but not sufficient for a launch, and the
+        # gap is reachable rather than theoretical: with --agent claude
+        # --allow-unsafe-agent and claude not on PATH, this announces the run and
+        # run_ai_audit then reports the CLI is not installed. Same shape for an
+        # unknown --agent name. So the real failure mode is announcing a run that
+        # does not happen, not omitting a line — and never a launch that was not
+        # announced, since every launch path passes through here first. Deciding
+        # it properly would mean resolving the binary before printing, which
+        # duplicates selection; the announcement is not a security control, so it
+        # is left as the cheap approximation with its error direction recorded.
+        if (args.agent or os.environ.get(AGENT_SELECT_ENV)) and args.allow_unsafe_agent:
+            # Deliberately not "read-only, agent config neutralised": quarantine
+            # always happens, but read-only confinement is a per-agent guarantee
+            # that the explicitly opted-in agents do not have. Claiming it for
+            # every run would state as fact the very thing --allow-unsafe-agent
+            # waives. What each run actually got is in the report's hardening
+            # caveat.
+            print("  running AI triage (agent-configuration paths quarantined) ...")
         ai, ai_ok, quarantined, ai_agent = run_ai_audit(
             tree, args.id, new_sha, old_sha, display_diff, agent=args.agent,
             allow_unsafe=args.allow_unsafe_agent)
         if ai_ok and ai_agent and (not all(AGENT_PROFILES[ai_agent]["hardening"].values())
                                     or AGENT_PROFILES[ai_agent].get("notes")):
-            print(f"  ⚠️  triage ran via {ai_agent}, which has caveats vs. claude "
-                  "— see the report for specifics.")
+            print(f"  ⚠️  triage ran via {ai_agent}, which does not confirm every "
+                  "hardening guarantee — see the report for specifics.")
 
     # Count the files a diff actually touches: 'diff --git' headers, not '---'
     # lines, which also match ordinary removed content such as a markdown rule.
@@ -1883,24 +2209,110 @@ def cmd_review(args) -> int:
                display_diff, fence, ""]
     md_path.write_text("\n".join(header), encoding="utf-8")
 
-    # 'reviewed' gates adoption, so it may only be set when triage actually ran.
-    # Otherwise a machine without the CLI would mark every candidate reviewed.
-    candidate.update({"reviewed": bool(ai_ok), "report": str(md_path),
+    # 'reviewed' gates adoption, so it records something this tool can assert as
+    # fact. It used to be bool(ai_ok) — "an AI ran" — on the reasoning that a
+    # machine without the CLI would otherwise mark every candidate reviewed.
+    # That reasoning tied the gate to the wrong event, and once triage became
+    # opt-in it broke outright: ai_ok is False on every default run, so the
+    # bypass that exists to make an unreviewed adoption conspicuous became
+    # mandatory on the ordinary path, and therefore meaningless.
+    #
+    # What the flag now records is what `review` actually did, stated no more
+    # generously than that: the candidate was fetched, the complete diff was
+    # written to disk, the report (with a capped copy of the diff inside it) was
+    # written next to it, and both paths were printed to stdout. Nothing was
+    # shown. Nobody's eyes were established to be on any of it.
+    #
+    # The verb matters here, because this is the load-bearing justification for
+    # decoupling the flag from ai_ok. "Presented" or "displayed" would smuggle in
+    # the reading that a human saw the diff, which is exactly the inference
+    # `reviewed` must not license — the tool cannot observe that and must not
+    # imply it. "Written to two files, paths printed" is the whole claim, and the
+    # tool can make it honestly because this line is reached only after both
+    # writes above have succeeded. The original worry does not apply to it — it
+    # has nothing to do with which CLIs are installed.
+    #
+    # This is still safe, because the human, not this flag, is the gate. `adopt`
+    # is interactive and refuses a non-tty without --yes; before it confirms it
+    # states whether triage ran, under which agent, and with which gaps. So
+    # "reviewed" means "review wrote the evidence out and said where it is",
+    # never "someone read it", never "someone approved it" and never "an AI
+    # blessed it". ai_ok stays recorded separately and is what adopt surfaces.
+    # --force-unreviewed keeps its original, narrower meaning: adopting a
+    # candidate `review` never examined at all.
+    #
+    # The exception, named rather than glossed over: `adopt --yes` waives that
+    # human gate, so `review && adopt --yes` in a script installs an upstream
+    # change with neither a human nor an AI having looked at it. That is a
+    # standing acceptance of exactly the kind $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT
+    # was retired for. It is kept because the alternative — making scripted
+    # adoption require --force-unreviewed — would make the escape hatch routine
+    # and destroy its signal, which is the regression this change undoes. The
+    # trade is documented in --yes's help and in the README's trust model
+    # instead. Anything that later makes --yes the common path reopens it.
+    candidate.update({"reviewed": True, "report": str(md_path),
                       "diff": str(diff_path), "reviewed_at": now_iso(),
-                      "ai_ok": bool(ai_ok)})
+                      "ai_ok": bool(ai_ok), "ai_agent": ai_agent if ai_ok else None})
     save_registry(reg)
 
     print(f"\nReport: {md_path}")
     print(f"Diff:   {diff_path}")
     if not ai_ok:
-        print("\nAI triage did not run, so this candidate is NOT marked reviewed.")
-        print("Read the diff yourself; `adopt` will require --force-unreviewed.")
+        print("\nAI triage did not run — there is no AI opinion on this candidate.")
+        print("The diff and the integrity checks are unaffected, and reading the")
+        print("diff yourself was always the actual review.")
     else:
-        print(f"\nRead it, then adopt with: omarchy-guard adopt {args.id}")
+        print(f"\nAI triage ran via {ai_agent}. It is advisory evidence, not approval.")
+    print(f"\nRead it, then adopt with: omarchy-guard adopt {args.id}")
     if args.notify:
         notify(f"Review ready — {args.id}",
                f"{old_sha[:12]} → {new_sha[:12]}\n{md_path}")
     return 0
+
+
+def ai_triage_disclosure(candidate: dict) -> list[str]:
+    """What to tell the human, before they confirm, about the AI opinion.
+
+    `reviewed` now means "review wrote the diff and the report and printed their
+    paths" — not that anyone opened either one, and deliberately silent about
+    whether an AI ever looked at the candidate. Both gaps point the same way: the
+    flag cannot tell the human what they are adopting. So the AI half is stated
+    here, at the moment they decide, rather than left inside a report whose path
+    was printed and may never have been followed: whether triage ran, on which
+    agent, and what that agent could not confirm.
+
+    Read out of the registry, so every interpolated value is sanitized and the
+    agent name is trusted only far enough to look up its profile. An unknown or
+    tampered name degrades to "no recognised agent" instead of being echoed as if
+    the guard vouched for it.
+    """
+    if candidate.get("ai_ok") is not True:
+        return ["AI triage: DID NOT RUN — there is no AI opinion on this candidate.",
+                "  Triage is opt-in (--agent <name> --allow-unsafe-agent). Nothing",
+                "  about the diff, the pin or the integrity checks depends on it;",
+                "  reading the diff yourself is the review either way."]
+    name = candidate.get("ai_agent")
+    if not isinstance(name, str) or name not in AGENT_PROFILES:
+        # No `or "unnamed"`: registry_field never returns a falsy string, so
+        # that fallback was dead. A missing or empty value already renders as
+        # <no ai_agent> / <empty ai_agent>, which says more than "unnamed" did.
+        return [f"AI triage: recorded as completed, but by no recognised agent "
+                f"({registry_field(candidate, 'ai_agent', 40)}).",
+                "  Treat that record as unreliable and read the diff yourself."]
+    lines = [f"AI triage: ran via `{name}`. Advisory evidence, never approval."]
+    missing = missing_host_guarantees(name)
+    if missing:
+        lines.append(f"  It did NOT confirm {_and_join(missing)}, so while it read")
+        lines.append("  this untrusted repository it could also reach this machine:")
+        for gap in missing:
+            body = textwrap.wrap(_HARDENING_GAP_LABELS.get(gap, gap), 68)
+            lines.append(f"    - {body[0] if body else gap}")
+            lines += [f"      {ln}" for ln in body[1:]]
+        lines.append("  A clean report from an agent that could be steered by the")
+        lines.append("  repository it was reviewing is not evidence that it is clean.")
+    else:
+        lines.append("  It confirmed every host-safety guarantee.")
+    return lines
 
 
 def cmd_adopt(args) -> int:
@@ -1932,6 +2344,8 @@ def cmd_adopt(args) -> int:
     if candidate.get("report"):
         # A registry-supplied path, so sanitized like every other stored string.
         print(f"Report: {registry_field(candidate, 'report', 400)}")
+    for line in ai_triage_disclosure(candidate):
+        print(line)
     if not args.yes:
         if not sys.stdin.isatty():
             raise GuardError("refusing to adopt without confirmation; pass --yes")
@@ -2218,7 +2632,17 @@ def cmd_summary(args) -> int:
             "ref": registry_field(entry, "ref"),
             "remote": registry_field(entry, "remote"),
             "candidate": short_commit(candidate["commit"]) if candidate else "",
+            # Two separate facts, because they used to be one and quietly stopped
+            # being. `reviewed` once meant "an AI ran"; it now means "review
+            # fetched the candidate and wrote the diff and the report", which is
+            # what the adoption gate keys on. A consumer that shows only
+            # `reviewed` would therefore present an untriaged candidate exactly
+            # as it presents a triaged one. `ai_ok` carries the half that was
+            # lost, so the JSON surface can say what the terminal disclosure in
+            # ai_triage_disclosure() says. Both are `is True` for the same reason
+            # the gate is: this comes out of an editable file.
             "reviewed": candidate is not None and candidate.get("reviewed") is True,
+            "ai_ok": candidate is not None and candidate.get("ai_ok") is True,
             "last_checked": registry_field(entry, "last_checked", 40, absent=""),
             "installed": (PLUGINS_DIR / plugin_id).is_dir(),
             "enabled": plugin_id in enabled,
@@ -3499,24 +3923,40 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--notify", action="store_true", help="send desktop notifications")
     p.set_defaults(func=cmd_check)
 
-    p = sub.add_parser("review", help="fetch, diff and AI-triage a pending candidate")
+    p = sub.add_parser(
+        "review",
+        help="fetch and diff a pending candidate (AI triage is opt-in, off by default)")
     p.add_argument("id")
     p.add_argument("--notify", action="store_true")
-    p.add_argument("--agent", choices=sorted(AGENT_PROFILES),
-                   help="AI CLI to use for triage (default: $OMARCHY_GUARD_AGENT, "
-                        "else the first installed agent with every host-safety "
-                        "guarantee confirmed, preferring claude)")
+    p.add_argument("--agent", choices=sorted(AGENT_PROFILES), help=agent_flag_help())
     p.add_argument("--allow-unsafe-agent", action="store_true",
-                   help="permit an agent without confirmed host-safety guarantees "
-                        f"({', '.join(sorted(UNSAFE_AGENTS))}); triage may then let the "
-                        "reviewed repository run commands on this machine")
+                   help=allow_unsafe_flag_help())
     p.set_defaults(func=cmd_review)
 
     p = sub.add_parser("adopt", help="install a reviewed candidate (human-gated)")
     p.add_argument("id")
-    p.add_argument("--yes", "-y", action="store_true", help="skip the confirmation prompt")
+    # --yes is a standing acceptance of the human gate, which is the same shape
+    # as the thing $OMARCHY_GUARD_ALLOW_UNSAFE_AGENT was retired for: an approval
+    # granted once, in advance, by someone who is not present when it is spent.
+    # It is kept anyway, because the alternative — making scripted adoption
+    # require --force-unreviewed — would make the escape hatch routine, which is
+    # the regression the previous round exists to undo. The trade is real, so it
+    # is stated in the help rather than left for a reader to notice.
+    p.add_argument("--yes", "-y", action="store_true",
+                   help="skip the confirmation prompt. This WAIVES the human "
+                        "review gate: it is the whole approval step, not a "
+                        "formality, and `review` marks a candidate reviewed for "
+                        "having written the diff and report, not for anyone "
+                        "having read them. `review && adopt --yes` in a script "
+                        "therefore adopts an upstream change with neither a human "
+                        "nor an AI having looked at it, and the triage disclosure "
+                        "adopt prints goes to a stdout nobody is reading. Use it "
+                        "for updates you have already reviewed by hand, not for "
+                        "unattended adoption of untrusted updates")
     p.add_argument("--force-unreviewed", action="store_true",
-                   help="adopt a candidate that was never reviewed")
+                   help="adopt a candidate that was never reviewed at all (no "
+                        "diff or report was ever produced for it). Not needed on "
+                        "the normal path, including when AI triage did not run")
     p.set_defaults(func=cmd_adopt)
 
     p = sub.add_parser("list", help="list enrolled plugins")
