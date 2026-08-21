@@ -3446,8 +3446,11 @@ class TestStagingIsAdversarySafe(MarketplaceTestCase):
 
     A predictable staging path (e.g. derived from the pid) can be pre-created
     as a symlink pointing anywhere; every write through it then lands outside
-    the plugin directory. mkdtemp removes the predictability and creates the
-    directory atomically with 0700.
+    the plugin directory. `_make_private_dir` removes the predictability with
+    `secrets.token_hex`, and claims the name with a single
+    `os.mkdir(name, 0o700, dir_fd=...)` — which fails on a name already taken
+    rather than writing through a planted symlink. Not `mkdtemp`: the name has
+    to be claimed relative to the pinned directory descriptor.
     """
 
     def setUp(self):
@@ -3487,6 +3490,24 @@ class TestStagingIsAdversarySafe(MarketplaceTestCase):
         self.assertIn("secrets.token_hex", body)
         self.assertIn("os.mkdir(name, 0o700, dir_fd=dir_fd)", body,
                       "the claim must be an atomic mkdir relative to the pinned root")
+
+        # Source inspection catches a weaker generator; only running the real
+        # thing shows what the generator actually produces.
+        self.plugins.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.plugins, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            prefix = ".guardstage."
+            name = og._make_private_dir(fd, prefix)
+            again = og._make_private_dir(fd, prefix)
+        finally:
+            os.close(fd)
+
+        self.assertTrue(
+            re.fullmatch(re.escape(prefix) + "[0-9a-f]{16}", name),
+            f"expected {prefix!r} plus 16 hex characters, got {name!r}")
+        self.assertNotEqual(name, prefix + str(os.getpid()),
+                            "the name must not be the pid-derived form")
+        self.assertNotEqual(name, again, "successive names must differ")
 
     def test_a_planted_symlink_cannot_redirect_writes(self):
         """Plant every plausible staging name as a symlink to an outside dir."""
@@ -3537,7 +3558,6 @@ class TestStagingIsAdversarySafe(MarketplaceTestCase):
             name=name, mode=stat_mode(self.plugins / name)))
         og.install_bar_widget()
         self.assertEqual(captured["mode"], 0o700)
-        self.assertNotIn(str(os.getpid()), captured["name"])
 
     def test_publish_never_replaces_a_target_that_appears_concurrently(self):
         """os.rename would silently replace an empty directory; RENAME_NOREPLACE
